@@ -29,4 +29,6 @@ phase0_data/*
 *.asv4
 *.hnd3
 *.hnd4
+!tests/golden/*.hnd3
+!tests/golden/*.hnd4
 .final*
