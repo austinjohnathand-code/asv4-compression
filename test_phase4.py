@@ -140,7 +140,11 @@ class TestPhase4Hnd4(unittest.TestCase):
 
     def test_hnd4_per_header_and_per_layer_crc32c_tamper_and_truncation(self):
         rng = np.random.default_rng(123)
-        cube = rng.integers(-3000, 3000, size=(16, 48, 48), dtype="<i2")
+        base = np.linspace(0, 1200, 48)[:, None] + np.linspace(0, 900, 48)[None, :]
+        cube = np.stack([
+            np.round((0.5 + 0.05 * b) * base + rng.normal(0, 10.0, (48, 48))).astype("<i2")
+            for b in range(16)
+        ], axis=0)
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)
             raw_in = td / "in.raw"
@@ -451,17 +455,17 @@ int main(void) {
                 self.assertEqual(ri.read_bytes(), ro.read_bytes(), f"Dense int32 mismatch in {tag}")
 
             # 2) Blind HND4 preserves FLAG_BLIND (0x01) and info reports HeaderCRC32C=PASS / rejects tampered header
-            c16 = np.zeros((16, 32, 32), dtype="<i2")
-            g = np.linspace(0, 1000, 32, dtype=np.float64)[:, None] + np.linspace(0, 800, 32)[None, :]
+            c16 = np.zeros((16, 64, 64), dtype="<i2")
+            g = np.linspace(0, 1000, 64, dtype=np.float64)[:, None] + np.linspace(0, 800, 64)[None, :]
             for b in range(16):
-                c16[b] = np.round((0.5 + 0.05 * b) * g + rng.normal(0, 4, (32, 32))).astype("<i2")
+                c16[b] = np.round((0.5 + 0.05 * b) * g + rng.normal(0, 4, (64, 64))).astype("<i2")
             r16 = td / "c16.raw"
             h4b = td / "c16_blind.hnd4"
             d16 = td / "c16_dec.raw"
             c16.tofile(r16)
             subprocess.run(
                 [str(HND3_BIN), "enc", str(r16), str(h4b), "--blind", "--dtype", "i16",
-                 "--tile-size", "16", "--crc", "--threads", "2"],
+                 "--tile-size", "32", "--stripes", "2", "--crc", "--threads", "2"],
                 check=True, stdout=subprocess.DEVNULL,
             )
             info_ok = subprocess.run([str(HND3_BIN), "info", str(h4b)], capture_output=True, text=True, check=True)
@@ -689,6 +693,140 @@ int main(void) {
                                         capture_output=True, text=True, check=True)
                     self.assertIn("SHA256=PASS", dr.stdout)
                     self.assertEqual(ri_r.read_bytes(), d_r.read_bytes())
+
+    def test_never_expand_stored_raw_per_tile_raw_and_overflow_cap_guard(self):
+        import phase3_codec
+        rng = np.random.default_rng(31415)
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+
+            # 1) Never-expand stress matrix (pure random + tiny tiled cubes!)
+            rand32 = rng.integers(-32768, 32768, size=(32, 64, 64), dtype="<i2")
+            y = np.linspace(0, 100, 24)[:, None]
+            x = np.linspace(0, 100, 24)[None, :]
+            smooth_tiny = np.stack([np.round((1 + 0.1 * b) * (y + x)).astype("<i2") for b in range(12)], axis=0)
+
+            for tag, arr, extra, max_ratio in [
+                ("rand_v3", rand32, ["--base-k", "6"], 1.001),
+                ("rand_v4_t32", rand32, ["--base-k", "6", "--tile-size", "32"], 1.001),
+                ("tiny_v3", smooth_tiny, ["--base-k", "6"], 1.006),
+                ("tiny_v4_t16", smooth_tiny, ["--base-k", "6", "--tile-size", "16"], 1.007),
+            ]:
+                ri = td / f"{tag}.raw"
+                hf = td / f"{tag}.hnd"
+                ro = td / f"{tag}_dec.raw"
+                arr.tofile(ri)
+                sh = ",".join(map(str, arr.shape))
+                subprocess.run(
+                    [str(HND3_BIN), "enc", str(ri), str(hf), "--shape", sh, "--dtype", "i16", "--threads", "4"] + extra,
+                    check=True, stdout=subprocess.DEVNULL,
+                )
+                ratio = hf.stat().st_size / ri.stat().st_size
+                self.assertLessEqual(ratio, max_ratio, f"{tag} expanded to {ratio:.4f}x > {max_ratio}")
+                # Info CRC32C must pass on HND4 FLAG_RAW too
+                info = subprocess.run([str(HND3_BIN), "info", str(hf)], capture_output=True, text=True, check=True)
+                if "v4" in tag:
+                    self.assertIn("HeaderCRC32C=PASS", info.stdout)
+                else:
+                    # HND3 FLAG_RAW must also decode cleanly in Python phase3_codec!
+                    py_rec = phase3_codec.decode_hnd3(hf.read_bytes())
+                    np.testing.assert_array_equal(py_rec, arr)
+                dec = subprocess.run([str(HND3_BIN), "dec", str(hf), str(ro), "--threads", "4"],
+                                     capture_output=True, text=True, check=True)
+                self.assertIn("SHA256=PASS", dec.stdout)
+                self.assertEqual(ri.read_bytes(), ro.read_bytes())
+                # Random-access single tile must also work on HND4 FLAG_RAW!
+                if "v4" in tag:
+                    t_out = td / f"{tag}_t11.raw"
+                    subprocess.run([str(HND3_BIN), "dec", str(hf), str(t_out), "--tile", "1,1"],
+                                   check=True, stdout=subprocess.DEVNULL)
+                    tsz = 32 if "t32" in tag else 16
+                    exp = arr[:, tsz : min(arr.shape[1], 2 * tsz), tsz : min(arr.shape[2], 2 * tsz)]
+                    got = np.fromfile(t_out, dtype="<i2").reshape(exp.shape)
+                    np.testing.assert_array_equal(got, exp)
+
+            # 2) Mixed compressible + incompressible tiles in one HND4 file (exercises per-tile stored-raw!)
+            mixed = np.zeros((16, 64, 64), dtype="<i2")
+            g = np.linspace(0, 1000, 64)[:, None] + np.linspace(0, 800, 64)[None, :]
+            for b in range(16):
+                mixed[b] = np.round((0.5 + 0.05 * b) * g).astype("<i2")
+            mixed[:, 32:, 32:] = rng.integers(-32768, 32768, size=(16, 32, 32), dtype="<i2")
+            ri_m = td / "mixed.raw"; hf_m = td / "mixed.hnd4"; ro_m = td / "mixed_dec.raw"
+            mixed.tofile(ri_m)
+            subprocess.run(
+                [str(HND3_BIN), "enc", str(ri_m), str(hf_m), "--shape", "16,64,64", "--dtype", "i16",
+                 "--base-k", "6", "--tile-size", "32", "--stripes", "2", "--threads", "4"],
+                check=True, stdout=subprocess.DEVNULL,
+            )
+            self.assertLess(hf_m.stat().st_size, int(ri_m.stat().st_size * 0.70))
+            dm = subprocess.run([str(HND3_BIN), "dec", str(hf_m), str(ro_m), "--threads", "4"],
+                                capture_output=True, text=True, check=True)
+            self.assertIn("SHA256=PASS", dm.stdout)
+            self.assertIn("CRC32C=PASS", dm.stdout)
+            self.assertEqual(ri_m.read_bytes(), ro_m.read_bytes())
+            # Random-access raw tile (1,1) AND compressed tile (0,0)
+            for ty, tx in [(0, 0), (1, 1)]:
+                to = td / f"mix_{ty}_{tx}.raw"
+                subprocess.run([str(HND3_BIN), "dec", str(hf_m), str(to), "--tile", f"{ty},{tx}"],
+                               check=True, stdout=subprocess.DEVNULL)
+                got = np.fromfile(to, dtype="<i2").reshape(16, 32, 32)
+                np.testing.assert_array_equal(got, mixed[:, ty * 32 : (ty + 1) * 32, tx * 32 : (tx + 1) * 32])
+
+            # 3) Overflow cap-bypass guard: (12, 2^31, 2^31) with max_samples=UINT64_MAX must fail cleanly!
+            c_ovf = r"""
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include "hnd3.h"
+int main(void) {
+    uint8_t h3[62] = {0};
+    memcpy(h3, "HND3", 4); h3[4] = 3; h3[5] = 4; h3[6] = 1; h3[7] = 0; h3[11] = 1;
+    uint32_t d0 = 12u, d1 = 0x80000000u, d2 = 0x80000000u;
+    memcpy(h3 + 14, &d0, 4); memcpy(h3 + 18, &d1, 4); memcpy(h3 + 22, &d2, 4);
+    hnd3_c_decode_opts dopt = {0};
+    dopt.max_level = -1; dopt.tile_y = -1; dopt.tile_x = -1;
+    dopt.verify_sha = 0; dopt.verify_crc = 0; dopt.threads = 1;
+    dopt.max_samples = UINT64_MAX;
+    uint8_t* out = NULL; size_t out_len = 0; char err[256] = {0};
+    int rc = hnd3_decode_buffer(h3, sizeof(h3), &dopt, &out, &out_len, NULL, NULL, NULL, NULL, err, sizeof(err));
+    if (rc == 0) { fprintf(stderr, "HND3 overflow cap bypass succeeded!\n"); return 1; }
+
+    uint8_t h4[84] = {0};
+    memcpy(h4, "HND4", 4); h4[4] = 4; h4[5] = 4; h4[6] = 1; h4[11] = 1;
+    memcpy(h4 + 12, &d0, 4); memcpy(h4 + 16, &d1, 4); memcpy(h4 + 20, &d2, 4);
+    memcpy(h4 + 24, &d1, 4); memcpy(h4 + 28, &d2, 4);
+    uint32_t one = 1u;
+    memcpy(h4 + 32, &one, 4); memcpy(h4 + 36, &one, 4);
+    rc = hnd3_decode_buffer(h4, sizeof(h4), &dopt, &out, &out_len, NULL, NULL, NULL, NULL, err, sizeof(err));
+    if (rc == 0) { fprintf(stderr, "HND4 overflow cap bypass succeeded!\n"); return 2; }
+    return 0;
+}
+"""
+            src = td / "ovf.c"; exe = td / "ovf"
+            src.write_text(c_ovf)
+            cpp_rt = "-lc++" if sys.platform == "darwin" else "-lstdc++"
+            subprocess.run(
+                ["cc", "-std=c99", "-O2", "-Wall", "-Wextra", f"-I{ROOT / 'include'}",
+                 str(src), str(LIB_A), cpp_rt, "-lm", "-pthread", "-o", str(exe)],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True)
+
+    def test_golden_wire_format_vectors(self):
+        gdir = ROOT / "tests" / "golden"
+        if not gdir.exists():
+            self.skipTest("tests/golden not generated yet")
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            for meta in sorted(gdir.glob("*.sha256")):
+                stem = meta.stem
+                stream_p = next(p for p in gdir.glob(f"{stem}.hnd*"))
+                exp_sha = meta.read_text().strip().split()[0]
+                out_raw = td / f"{stem}.raw"
+                dec = subprocess.run([str(HND3_BIN), "dec", str(stream_p), str(out_raw), "--threads", "2"],
+                                     capture_output=True, text=True, check=True)
+                self.assertIn("SHA256=PASS", dec.stdout)
+                self.assertEqual(sha256_bytes(out_raw.read_bytes()), exp_sha, f"Golden vector {stem} drifted!")
 
 
 if __name__ == "__main__":

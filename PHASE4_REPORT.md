@@ -130,9 +130,32 @@ Both codecs now have dedicated coverage-guided `libFuzzer` harnesses built with 
 
 - `make all` compiles `./asv4`, `./hnd2`, `libhnd3.a`, and `./hnd3` with **0 warnings** under `-Wall -Wextra`.
 - `make test` passes **23/23 unit & integration tests** across `test_phase1.py`, `test_phase2.py`, `test_phase3.py`, and [`test_phase4.py`](test_phase4.py) (tiled BSQ/BIL/BIP ragged edge tiles & tile-row strip decode across `i16`/`u16`/`i32`, `FLAG_HIST_LUT` `fmt=1` sparse `u16`/`i16` & `fmt=2` bitmap `u16` untiled/tiled/progressive-palette/`--blind` + real `Brain_MRI`/`Cells3D` round-trips, dense full-range `±1.9e9` `int32` multi-band UBSan round-trip, random-access single-tile & preview decode, per-header/tile-index/layer CRC32C tamper & truncation checks, guaranteed-$L_\infty$ near-lossless including dtype min/max extremes, blind `HND4` `FLAG_BLIND` preservation, header-only `hnd3 info` CRC32C verification, strict integer/shape CLI validation on both `hnd3` and `asv4`, and standalone C99 `cc -std=c99` linkage against `libhnd3.a`), plus UBSan + portable FIPS 180-4 SHA-256 + ARM64 NEON↔scalar bit-exact parity + 5,000-iteration `libc++`/`libstdc++`-hardened debug fuzz.
-- **Post-release audit & v4.0.2 upgrades**:
+- **Post-release audit & v4.0.2–v4.0.3 upgrades**:
   - Fixed a latent signed `int64_t` overflow in `pack_rans_stripe` (`cpp/hnd3_rans.hpp`) on dense full-range `±1.9e9` `int32` cubes by factoring ONE shared `unsigned __int128` activity/EMA helper used identically by encoder and decoder.
   - Hardened `complete_pivoted_ldu` against degenerate/singular pivots and `int32_t` quantization overflows, added `std::endian::little` static check, added `layer_bytes` sum validation and full `ifstream` short-read/64-bit-overflow checks in `encode_file`/`decode_file`.
   - Optimized `HND4` streaming file I/O (`extract_tile_from_file` contiguous `≤ 4 MB` BSQ band-strip reads + `decode_file` `≤ 64 MiB` multi-column tile-row strip write buffer across BSQ/BIL/BIP), lifting AVIRIS `tile=128` (`k=0`) encode from `53.6 → 75.6–84.5 MB/s` and full-scene disk decode from `51.0 → 59.9 → 114.1 MB/s` (`2.24×` end-to-end across `v4.0.1` + `v4.0.2`; `91.6%` of untiled) at `144 MB` Decode RSS (`15.1×` below untiled).
   - Added auto-gated reversible monotonic histogram compaction LUT (`FLAG_HIST_LUT`, `--hist-lut auto|on|off`), lifting `Cells3D` past `cjxl 0.13` (`8.938 vs 9.618 b/s` at `2.5×` decode speed) and cutting `Brain_MRI` from `7.083` to `2.717–2.796 b/s` with `0%` false triggers on dense hyperspectral cubes.
   - Added header-only `hnd3::inspect_file`, strict `strtol`/`strtoull` CLI validation on both `./hnd3` and `./asv4` (closing an infinite-loop bug on `./asv4 c --block-mb 0`), and accurate `SHA256=` labels.
+  - **v4.0.3 hardening & never-expand guarantee** (addressing independent x86-64 Linux audit + line-by-line C++ audit):
+    - Fixed `tot64 * d2 > max_samples` 64-bit wrap bypass (`unsigned __int128` + `dim ≤ INT_MAX`), `B > 65535` silent `uint16_t` truncation, duplicate LDU permutation validation, NEON `int32` extreme-diagonal fallback guard, and encoder `uabs64()` parity in `pack_refine_stripe` / `encode_tile_layers`.
+    - Eliminated redundant 3× subband RAM copies in `k=0` mode (cutting untiled AVIRIS `k=0` Peak RSS from `2,981 → 1,918 MB` Enc / `2,169 → 1,638 MB` Dec with zero wire change).
+    - Added **never-worse-than-raw stored-raw fallbacks** in both `HND3` (`FLAG_RAW`, wire-compatible with `phase3_codec.py`) and `HND4` (per-tile CRC32C-protected raw fallback + file-level `FLAG_RAW` supporting O(tile) `--tile TY,TX`): drops `random (32,64,64)` from `1.151×/1.416× → 1.0002×/1.0003×` and tiny `smooth (12,24,24) tile=16` from `4.640× → 1.0061×`.
+    - Exposed `mode_code` and `hist_lut_mode` in `hnd3_c_encode_opts` (C ABI), added `PORTABLE=1` in `Makefile`, committed [`WIRE_FORMAT.md`](WIRE_FORMAT.md) and golden regression vectors in [`tests/golden/`](tests/golden/) (`25/25` passing tests).
+
+---
+
+## 7. Real-Cube Entropy-Coder & Transform Ceiling Analysis ([`bench/measure_coder_ceiling.py`](bench/measure_coder_ceiling.py))
+
+Before modifying the entropy coder, we ran a pre-registered ceiling measurement across all four uncropped real hyperspectral scenes:
+
+| Uncropped Real Scene | `HND3 k0` | `HND3 k6` | `HND4 t128` | `LDU+5/3` Zero-Hdr Laplace | `t128` Zero-Hdr Laplace | `LDU+MED` Laplace | `Spec5/3+2D5/3` | `LDU+5/3` `H0` → **Per-Band DWT-Skip `H0`** | `LDU+cjxl` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Indian Pines** `(200, 145, 145)` | `6.485` | `6.561` | `6.734` | `6.414` | **`6.444`** (`−0.290`) | `6.620` | `6.638` | `6.401` → **`6.343`** (`94/200` skip, `−0.058`) | `6.558` |
+| **Salinas** `(204, 512, 217)` | `4.657` | `4.628` | `4.737` | `4.693` | `4.699` (`−0.038`) | `4.744` | `4.997` | `4.675` → **`4.589`** (`173/204` skip, `−0.085`) | `4.043`* |
+| **PaviaU** `(103, 610, 340)` | `6.366` | `6.354` | `6.542` | `6.418` | **`6.437`** (`−0.105`) | `6.798` | `6.598` | `6.398` → **`6.270`** (`92/103` skip, `−0.128`) | `6.558` |
+| **AVIRIS Holdout** `(224, 745, 398)` | `3.068` | `2.940` | `3.119` | `3.098` | `3.093` (`−0.026`) | `3.298` | **`2.963`** | `3.024` → **`2.837`** (`215/224` skip, **`−0.187`**) | `2.868`* |
+
+*Key empirical findings:*
+1. **Why `LDU + cjxl` won on `Salinas` (`4.043` vs `4.628`) while losing on `Indian Pines` & `PaviaU`**: Forensic inspection shows **`Salinas.mat` contains `20.80%` exact all-204-band vertical pixel copies (`arr[:, y, x] == arr[:, y-1, x]`)** from nearest-neighbor orthorectification (`AVIRIS` likewise has `13.34%` exact `-50` nodata swath-border pixel copies, while `Indian Pines` and `PaviaU` have `0.00%`). `cjxl`'s Modular LZ77/North predictor codes exact pixel copies near-free, whereas 2D 5/3 wavelets smear them across neighbors.
+2. **Falsified levers**: Plain 2D MED loses to 2D 5/3 on `4/4` real cubes (`+0.05..+0.38 b/s`), and Spectral 5/3 loses to `LDU`-RKLT on `3/4` real cubes (`+0.22..+0.34 b/s`; wins only on low-entropy AVIRIS due to full-LDU lifting noise). Rigid `β=1` Laplace eliminates tiled table bloat (`−0.03` to `−0.29 b/s` on `tile=128`), but trails static tables slightly on untiled `Salinas`/`PaviaU`/`AVIRIS` because tail PCs are Gaussian/zero-inflated rather than pure Laplace.
+3. **Winning lever discovered (`4/4` real scenes)**: **Per-band adaptive 2D 5/3 DWT bypass on spatially white tail PCs** (`47%–96%` of all bands after `LDU`-RKLT!) cuts entropy on **every single real scene** (`−0.058`, `−0.085`, `−0.128`, **`−0.187 b/s` / `−6.2%` on AVIRIS** → `2.837 b/s` `H0`), skips `47–96%` of 2D DWT compute, and collapses `10` wavelet subbands to `1` on bypassed stripes (slashing tiled static-table overhead by up to `8×`).

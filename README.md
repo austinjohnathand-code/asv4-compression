@@ -13,7 +13,7 @@ This repository contains **two independent C++20 codecs** built under a staged f
 
 ASV4 discovers binary structure online without schemas or backward seeks, applies fused SIMD bijective transforms (including nibble-rotated byte-plane transposition `T2_NIBROT`), coalesces transformed and raw spans into lazy persistent `zstd` streams, and falls back to raw `zstd --long=27` on unstructured or adversarial data.
 
-- **Real public LLM weights & astronomy rasters** *(note: ZipNN optimizes for multi-threaded aligned tensor loading, whereas ASV4 is single-threaded and schema-free; single-run margins over ZipNN are `0.17%–0.39%`)*:
+- **Real public LLM weights & astronomy rasters** *(note: ZipNN optimizes for multi-threaded aligned tensor loading, whereas ASV4 is single-threaded and schema-free; single-run margins over ZipNN are `0.39%–0.67%` relative to ZipNN size)*:
   - **GPT-2 FP32 (`real_gpt2_f32.safetensors`, `522.7 MiB`)**: `394.91 MiB` (`−10.38%` vs. `zstd -19 --long=27`) at `211 MB/s` enc / `1,252 MB/s` dec (1T) vs. ZipNN 0.5.4 `397.59 MiB`, OpenZL `le32` `398.43 MiB`, Blosc2 `401.61 MiB`.
   - **SmolLM2-135M BF16 (`real_smollm2_bf16.safetensors`, `256.6 MiB`)**: `170.44 MiB` (`−15.09%` vs. `zstd -3 --long=27`) at `208 MB/s` enc / `927 MB/s` dec (1T) vs. ZipNN 0.5.4 `171.10 MiB`, Blosc2 `177.25 MiB`, OpenZL `bf16Decon` `178.68 MiB`.
   - **Hubble WFPC2 FITS (`real_hubble_eagle_f32.fits`, `29.5 MiB`)**: `15.28 MiB` (`−16.86%` vs. `zstd -19 --long=27`; supervised OpenZL `15.14 MiB`) at `146 MB/s` enc / `680 MB/s` dec.
@@ -169,7 +169,8 @@ python3 v3/bench_final_refresh.py
 | [`bench/fetch_hnd3_data.py`](bench/fetch_hnd3_data.py), [`bench/bench_hnd3.py`](bench/bench_hnd3.py), [`bench/bench_ccsds123_b2.py`](bench/bench_ccsds123_b2.py) | Reproducible SHA-256 dataset fetcher, full benchmark suite (`make bench-hnd3`), & NTNU CCSDS-123.0-B-2 comparison |
 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Multi-platform GitHub Actions CI (`ubuntu-latest` x86_64, `macos-latest` arm64, + `libFuzzer + ASan + UBSan`) |
 | [`Makefile`](Makefile) | Auto-detecting C++20 build (`make`, `make libhnd3`, `make bench`, `make bench-hnd3`, `make test`, `make fuzz`) |
-| [`ARCHITECTURE.md`](ARCHITECTURE.md) | System architecture & Mermaid diagrams for ASV4 v4.1 and HND3/HND4 (Phases 0–4) |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md), [`WIRE_FORMAT.md`](WIRE_FORMAT.md) | System architecture, Mermaid diagrams, and exact binary wire-format specifications (`HND3`, `HND4`, `ASV3/4`) |
+| [`tests/golden/`](tests/golden/) | Committed golden binary wire-format regression vectors (`HND3`, tiled `HND4`, `FLAG_HIST_LUT`, `FLAG_RAW`) |
 | [`cpp/hnd2.cpp`](cpp/hnd2.cpp) | Phase 2 C++20 NEON HND2 engine (7-layer quality-embedded lossless) |
 | [`phase3_codec.py`](phase3_codec.py), [`phase2_codec.py`](phase2_codec.py), [`phase1_codec.py`](phase1_codec.py) | Wire-compatible Python+Numba reference codecs for Phases 1–3 |
 | [`phase0_harness.py`](phase0_harness.py) | Phase 0 falsification harness v2.2 (Blue Book CCSDS-123, real Rice, Gates 0A–0D, Track B) |

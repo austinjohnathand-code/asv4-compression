@@ -146,6 +146,8 @@ typedef struct hnd3_c_encode_opts {
     uint32_t tile_size;     // 0 = untiled
     uint32_t max_error;     // 0 = lossless; >0 = guaranteed L_inf <= max_error
     int32_t threads;        // 0 = auto
+    uint8_t mode_code;      // 0 = auto, 1 = full, 2 = clustered, 3 = none
+    uint8_t hist_lut_mode;  // 0 = auto, 1 = on, 2 = off
 } hnd3_c_encode_opts;
 
 typedef struct hnd3_c_decode_opts {

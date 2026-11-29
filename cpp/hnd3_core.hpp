@@ -567,7 +567,7 @@ static LduStage complete_pivoted_ldu(const std::vector<double>& A_in, const std:
         L.assign(static_cast<size_t>(M) * M, 0.0);
         U.assign(static_cast<size_t>(M) * M, 0.0);
         d.assign(M, 0.0);
-        for (int i = 0; i < M; ++i) { rp[i] = i; cp[i] = i; L[i*M+i] = 1.0; U[i*M+i] = 1.0; }
+        for (int i = 0; i < M; ++i) { rp[i] = static_cast<uint16_t>(i); cp[i] = static_cast<uint16_t>(i); L[i*M+i] = 1.0; U[i*M+i] = 1.0; }
         int swaps = 0;
         for (int k = 0; k < M; ++k) {
             double best = -1.0; int bp = k, bq = k;
@@ -629,7 +629,7 @@ static LduStage complete_pivoted_ldu(const std::vector<double>& A_in, const std:
     st.dperm.resize(M);
     double log_cur = 0.0;
     for (int step = 0; step < M; ++step) {
-        int best_i = -1; double best_v = 1e30;
+        int best_i = 0; double best_v = 1e30;
         for (int i = 0; i < M; ++i) if (!used[i]) {
             double v = std::abs(log_cur + log_d[i]);
             if (v < best_v) { best_v = v; best_i = i; }
@@ -743,10 +743,22 @@ static inline void ldu_row_madd_i64(int64_t* dst, const int64_t* Y, int nb,
 
 static void ldu_apply_stage(int64_t* X, size_t N, const LduStage& st, bool inverse, bool use_i32_neon, int n_threads) {
     const int M = st.M;
+    bool stage_neon_ok = use_i32_neon && (M <= 512);
+    if (stage_neon_ok) {
+        constexpr int64_t MAX_NEON_DIAG = 16LL * LDU_SCALE;
+        for (int k = 0; k < M - 1; ++k) {
+            if (std::abs(static_cast<int64_t>(st.cq[k])) > MAX_NEON_DIAG ||
+                std::abs(static_cast<int64_t>(st.inv_cq_m1[k])) > MAX_NEON_DIAG ||
+                std::abs(static_cast<int64_t>(st.cq_m1[k])) > MAX_NEON_DIAG) {
+                stage_neon_ok = false;
+                break;
+            }
+        }
+    }
     static constexpr size_t BLK = 1024;
     size_t n_blks = (N + BLK - 1) / BLK;
     parallel_for(n_blks, n_threads, [&](size_t b_lo, size_t b_hi) {
-        if (use_i32_neon) {
+        if (stage_neon_ok) {
             std::vector<int32_t> Y(static_cast<size_t>(M) * BLK);
             for (size_t bi = b_lo; bi < b_hi; ++bi) {
                 size_t n0 = bi * BLK;
@@ -932,21 +944,33 @@ static LduStage unpack_ldu_stage(const uint8_t* p, size_t& pos, size_t end_pos, 
     if (pos + need > end_pos) throw std::runtime_error("Truncated LDU stage payload");
     st.M = M;
     st.grp.resize(M); st.rperm.resize(M); st.cperm.resize(M); st.dperm.resize(M);
+    std::vector<uint8_t> seen_b(static_cast<size_t>(B_max), 0);
     for (int i = 0; i < M; ++i) {
         st.grp[i] = read_le<uint16_t>(p + pos); pos += 2;
-        if (st.grp[i] >= static_cast<uint16_t>(B_max)) throw std::runtime_error("OOB LDU grp");
+        if (st.grp[i] >= static_cast<uint16_t>(B_max) || seen_b[st.grp[i]])
+            throw std::runtime_error("Invalid or duplicate LDU grp");
+        seen_b[st.grp[i]] = 1;
     }
+    std::vector<uint8_t> seen_p(static_cast<size_t>(M), 0);
     for (int i = 0; i < M; ++i) {
         st.rperm[i] = read_le<uint16_t>(p + pos); pos += 2;
-        if (st.rperm[i] >= static_cast<uint16_t>(M)) throw std::runtime_error("OOB LDU rperm");
+        if (st.rperm[i] >= static_cast<uint16_t>(M) || seen_p[st.rperm[i]])
+            throw std::runtime_error("Invalid or duplicate LDU rperm");
+        seen_p[st.rperm[i]] = 1;
     }
+    std::fill(seen_p.begin(), seen_p.end(), 0);
     for (int i = 0; i < M; ++i) {
         st.cperm[i] = read_le<uint16_t>(p + pos); pos += 2;
-        if (st.cperm[i] >= static_cast<uint16_t>(M)) throw std::runtime_error("OOB LDU cperm");
+        if (st.cperm[i] >= static_cast<uint16_t>(M) || seen_p[st.cperm[i]])
+            throw std::runtime_error("Invalid or duplicate LDU cperm");
+        seen_p[st.cperm[i]] = 1;
     }
+    std::fill(seen_p.begin(), seen_p.end(), 0);
     for (int i = 0; i < M; ++i) {
         st.dperm[i] = read_le<uint16_t>(p + pos); pos += 2;
-        if (st.dperm[i] >= static_cast<uint16_t>(M)) throw std::runtime_error("OOB LDU dperm");
+        if (st.dperm[i] >= static_cast<uint16_t>(M) || seen_p[st.dperm[i]])
+            throw std::runtime_error("Invalid or duplicate LDU dperm");
+        seen_p[st.dperm[i]] = 1;
     }
     st.sign0.assign(M, 1); st.dsgn.assign(M, 1);
     for (int i = 0; i < M; ++i) if ((p[pos + (i >> 3)] >> (7 - (i & 7))) & 1) st.sign0[i] = -1;

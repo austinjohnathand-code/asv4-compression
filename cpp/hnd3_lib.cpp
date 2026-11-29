@@ -62,6 +62,18 @@ static inline int64_t nl_dequant(int64_t q, uint32_t max_err, uint8_t dt_code) {
         v, std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max()));
 }
 
+static inline uint64_t checked_cube_samples(uint32_t d0, uint32_t d1, uint32_t d2, uint64_t max_samples) {
+    constexpr uint32_t MAX_DIM = static_cast<uint32_t>(std::numeric_limits<int>::max());
+    if (d0 == 0 || d1 == 0 || d2 == 0)
+        throw std::runtime_error("Zero dimension in HND header");
+    if (d0 > MAX_DIM || d1 > MAX_DIM || d2 > MAX_DIM)
+        throw std::runtime_error("HND dimension exceeds INT_MAX");
+    unsigned __int128 tot128 = static_cast<unsigned __int128>(d0) * d1 * d2;
+    if (tot128 > max_samples)
+        throw std::runtime_error("HND cube dimensions exceed sample safety cap");
+    return static_cast<uint64_t>(tot128);
+}
+
 static void validate_encode_opts(const EncodeOptions& opt) {
     uint8_t dt = static_cast<uint8_t>(opt.dtype);
     if (dt != DT_I16 && dt != DT_U16 && dt != DT_I32)
@@ -237,7 +249,7 @@ struct SpectralModel {
 static SpectralModel fit_spectral_model(int64_t* X, int B, size_t N_samp, size_t total_cube_samples,
                                         const std::string& spec_mode, bool use_i32_neon, int n_threads) {
     SpectralModel m;
-    if (B <= 1 || spec_mode == "none" || N_samp == 0) {
+    if (B <= 1 || B > 65535 || spec_mode == "none" || N_samp == 0) {
         m.spec_code = SPEC_NONE;
         return m;
     }
@@ -387,22 +399,26 @@ static EncodedTile encode_tile_layers(int64_t* tile, int B, int th, int tw,
         });
     }
 
-    std::vector<std::vector<int64_t>> cur_subs(n_subs), par_mid(n_subs);
-    for (size_t si = 0; si < n_subs; ++si) {
-        int p = std::max(0, static_cast<int>(base_k) - sched[si].offset);
-        const auto& fs = full_subs[si];
-        cur_subs[si].resize(fs.size());
-        if (base_k > 0 && p > 0) {
-            par_mid[si].resize(fs.size());
-            for (size_t i = 0; i < fs.size(); ++i) {
-                int64_t v = fs[i];
-                int64_t q = ((v >= 0) ? v : -v) >> p;
-                cur_subs[si][i] = (v >= 0) ? q : -q;
-                par_mid[si][i] = dequant_mid(cur_subs[si][i], p);
+    std::vector<std::vector<int64_t>> cur_subs, par_mid;
+    if (base_k > 0) {
+        cur_subs.resize(n_subs);
+        par_mid.resize(n_subs);
+        for (size_t si = 0; si < n_subs; ++si) {
+            int p = std::max(0, static_cast<int>(base_k) - sched[si].offset);
+            const auto& fs = full_subs[si];
+            cur_subs[si].resize(fs.size());
+            if (p > 0) {
+                par_mid[si].resize(fs.size());
+                for (size_t i = 0; i < fs.size(); ++i) {
+                    int64_t v = fs[i];
+                    uint64_t q = (p < 64) ? (uabs64(v) >> p) : 0ULL;
+                    cur_subs[si][i] = (v >= 0) ? static_cast<int64_t>(q) : static_cast<int64_t>(0ULL - q);
+                    par_mid[si][i] = dequant_mid(cur_subs[si][i], p);
+                }
+            } else {
+                cur_subs[si] = fs;
+                par_mid[si] = fs;
             }
-        } else {
-            cur_subs[si] = fs;
-            par_mid[si] = fs;
         }
     }
 
@@ -416,12 +432,14 @@ static EncodedTile encode_tile_layers(int64_t* tile, int B, int th, int tw,
             int b0, b1; stripe_bounds(B, n_stripes, gi, b0, b1);
             int Bs = b1 - b0;
             size_t shw = static_cast<size_t>(sd.h()) * sd.w();
+            const int64_t* cur_ptr = (base_k > 0) ? cur_subs[si].data() : full_subs[si].data();
             const int64_t* par = nullptr; int pH = 0, pW = 0;
             if (sd.par_idx >= 0) {
                 pH = sched[sd.par_idx].h(); pW = sched[sd.par_idx].w();
-                par = par_mid[sd.par_idx].data() + static_cast<size_t>(b0) * pH * pW;
+                const int64_t* par_base = (base_k > 0) ? par_mid[sd.par_idx].data() : full_subs[sd.par_idx].data();
+                par = par_base + static_cast<size_t>(b0) * pH * pW;
             }
-            base_blobs[ti] = pack_rans_stripe(cur_subs[si].data() + static_cast<size_t>(b0) * shw,
+            base_blobs[ti] = pack_rans_stripe(cur_ptr + static_cast<size_t>(b0) * shw,
                                               Bs, sd.h(), sd.w(), par, pH, pW);
         }
     });
@@ -429,9 +447,10 @@ static EncodedTile encode_tile_layers(int64_t* tile, int B, int th, int tw,
     for (size_t ti = 0; ti < n_tasks; ++ti)
         et.payload.insert(et.payload.end(), base_blobs[ti].begin(), base_blobs[ti].end());
     size_t base_len = et.payload.size() - base_start;
+    if (base_len > 0xFFFFFFFFULL) throw std::runtime_error("HND4 base layer exceeds 4 GiB limit");
     et.layer_bytes[base_k] = static_cast<uint32_t>(base_len);
     et.layer_crc[base_k] = crc32c_impl(et.payload.data() + base_start, base_len);
-    par_mid.clear();
+    par_mid.clear(); par_mid.shrink_to_fit();
 
     for (int k = static_cast<int>(base_k) - 1; k >= 0; --k) {
         size_t l_start = et.payload.size();
@@ -475,6 +494,7 @@ static EncodedTile encode_tile_layers(int64_t* tile, int B, int th, int tw,
                 et.payload.insert(et.payload.end(), rblobs[ti].begin(), rblobs[ti].end());
         }
         size_t l_len = et.payload.size() - l_start;
+        if (l_len > 0xFFFFFFFFULL) throw std::runtime_error("HND4 refine layer exceeds 4 GiB limit");
         et.layer_bytes[k] = static_cast<uint32_t>(l_len);
         et.layer_crc[k] = crc32c_impl(et.payload.data() + l_start, l_len);
     }
@@ -523,7 +543,8 @@ static std::vector<int64_t> decode_tile_layers(
         }
     }
 
-    std::vector<std::vector<int64_t>> cur_subs(n_subs), par_mid(n_subs);
+    std::vector<std::vector<int64_t>> cur_subs(n_subs);
+    std::vector<std::vector<int64_t>> par_mid(base_k > 0 ? n_subs : 0);
     for (int lv = 0; lv <= static_cast<int>(plan.size()); ++lv) {
         if (base_k == 0 && lv > lv_cap) break;
         std::vector<size_t> lv_subs;
@@ -532,7 +553,7 @@ static std::vector<int64_t> decode_tile_layers(
                 lv_subs.push_back(si);
                 size_t ssz = static_cast<size_t>(B) * sched[si].h() * sched[si].w();
                 cur_subs[si].assign(ssz, 0);
-                par_mid[si].assign(ssz, 0);
+                if (base_k > 0) par_mid[si].assign(ssz, 0);
             }
         }
         size_t lt = lv_subs.size() * n_stripes;
@@ -549,21 +570,20 @@ static std::vector<int64_t> decode_tile_layers(
                 const int64_t* par = nullptr; int pH = 0, pW = 0;
                 if (sd.par_idx >= 0) {
                     pH = sched[sd.par_idx].h(); pW = sched[sd.par_idx].w();
-                    par = par_mid[sd.par_idx].data() + static_cast<size_t>(b0) * pH * pW;
+                    const int64_t* par_base = (base_k > 0) ? par_mid[sd.par_idx].data() : cur_subs[sd.par_idx].data();
+                    par = par_base + static_cast<size_t>(b0) * pH * pW;
                 }
                 unpack_rans_stripe(data, b_pos[ti], b_len[ti], dst, Bs, sd.h(), sd.w(), par, pH, pW);
-                int64_t* pdst = par_mid[si].data() + static_cast<size_t>(b0) * shw;
-                size_t cnt = static_cast<size_t>(Bs) * shw;
                 if (base_k > 0) {
+                    int64_t* pdst = par_mid[si].data() + static_cast<size_t>(b0) * shw;
+                    size_t cnt = static_cast<size_t>(Bs) * shw;
                     int p = std::max(0, static_cast<int>(base_k) - sd.offset);
                     for (size_t i = 0; i < cnt; ++i) pdst[i] = dequant_mid(dst[i], p);
-                } else {
-                    std::memcpy(pdst, dst, cnt * sizeof(int64_t));
                 }
             }
         });
     }
-    par_mid.clear();
+    par_mid.clear(); par_mid.shrink_to_fit();
     for (size_t si = 0; si < n_subs; ++si) {
         if (cur_subs[si].empty())
             cur_subs[si].assign(static_cast<size_t>(B) * sched[si].h() * sched[si].w(), 0);
@@ -670,7 +690,30 @@ static std::vector<uint8_t> encode_hnd3_v3(const uint8_t* raw_bytes, uint32_t d0
     auto plan = build_dwt_plan(H, W, n_lv);
     auto et = encode_tile_layers(work.data(), B, H, W, static_cast<uint8_t>(plan.size()), base_k, n_stripes, n_threads);
 
+    size_t raw_len = tot * itemsize;
     std::vector<uint8_t> out;
+    // Never-worse-than-raw fallback (wire-compatible with phase3_codec.py FLAG_RAW!)
+    if (sm.bytes.size() + et.payload.size() >= raw_len) {
+        out.reserve(HDR_SIZE + raw_len);
+        out.insert(out.end(), MAGIC, MAGIC + 4);
+        out.push_back(VERSION);
+        out.push_back(static_cast<uint8_t>(flags | FLAG_RAW));
+        out.push_back(dt_code);
+        out.push_back(SPEC_NONE);
+        out.push_back(0);
+        out.push_back(spec_axis);
+        out.push_back(0);
+        out.push_back(1);
+        write_le<uint16_t>(out, 1);
+        write_le<uint32_t>(out, d0);
+        write_le<uint32_t>(out, d1);
+        write_le<uint32_t>(out, d2);
+        out.insert(out.end(), sha.begin(), sha.end());
+        write_le<uint32_t>(out, 0);
+        out.insert(out.end(), raw_bytes, raw_bytes + raw_len);
+        return out;
+    }
+
     out.reserve(HDR_SIZE + sm.bytes.size() + et.payload.size());
     out.insert(out.end(), MAGIC, MAGIC + 4);
     out.push_back(VERSION);
@@ -714,11 +757,8 @@ static DecodedCube decode_hnd3_v3(const uint8_t* data, size_t len, const DecodeO
         throw std::runtime_error("Invalid dt_code");
     if (spec_code > SPEC_CLUSTERED_LDU || spec_axis > 2 || n_lv > 8 || base_k > 15 || n_stripes == 0)
         throw std::runtime_error("Invalid HND3 header field");
-    if (d0 == 0 || d1 == 0 || d2 == 0) throw std::runtime_error("Zero dimension in HND3 header");
-    uint64_t tot64 = static_cast<uint64_t>(d0) * d1;
-    if (tot64 > opt.max_samples || tot64 * d2 > opt.max_samples)
-        throw std::runtime_error("HND3 cube dimensions exceed sample safety cap");
-    size_t tot = static_cast<size_t>(tot64 * d2);
+    uint64_t tot64 = checked_cube_samples(d0, d1, d2, opt.max_samples);
+    size_t tot = static_cast<size_t>(tot64);
     size_t itemsize = dtype_size(dt_code);
     int n_threads = resolve_threads(opt.threads);
 
@@ -726,8 +766,10 @@ static DecodedCube decode_hnd3_v3(const uint8_t* data, size_t len, const DecodeO
     res.version = 3; res.d0 = d0; res.d1 = d1; res.d2 = d2; res.dt_code = dt_code;
 
     if (flags & FLAG_RAW) {
-        if (tot * itemsize > len - HDR_SIZE) throw std::runtime_error("Truncated raw HND3 stream");
-        res.raw_bytes.assign(data + HDR_SIZE, data + HDR_SIZE + tot * itemsize);
+        unsigned __int128 raw_need = static_cast<unsigned __int128>(tot64) * itemsize;
+        if (raw_need > len - HDR_SIZE) throw std::runtime_error("Truncated raw HND3 stream");
+        size_t raw_sz = static_cast<size_t>(raw_need);
+        res.raw_bytes.assign(data + HDR_SIZE, data + HDR_SIZE + raw_sz);
         res.sha_checked = opt.verify_sha;
         res.sha_ok = (!opt.verify_sha) || (sha256_bytes(res.raw_bytes.data(), res.raw_bytes.size()) == sha_exp);
         if (opt.verify_sha && !res.sha_ok) throw std::runtime_error("SHA-256 mismatch on raw HND3!");
@@ -863,11 +905,10 @@ static ParsedHnd4Meta parse_hnd4_meta(const uint8_t* data, size_t len, uint64_t 
         throw std::runtime_error("Invalid HND4 dt_code");
     if (m.spec_code > SPEC_CLUSTERED_LDU || m.spec_axis > 2 || m.n_lv > 8 || m.base_k > 15 || m.n_stripes == 0)
         throw std::runtime_error("Invalid HND4 header field");
-    if (m.d0 == 0 || m.d1 == 0 || m.d2 == 0 || m.tile_h == 0 || m.tile_w == 0)
-        throw std::runtime_error("Zero dimension in HND4 header");
-    uint64_t tot64 = static_cast<uint64_t>(m.d0) * m.d1;
-    if (tot64 > max_samples || tot64 * m.d2 > max_samples)
-        throw std::runtime_error("HND4 cube dimensions exceed sample safety cap");
+    constexpr uint32_t MAX_DIM = static_cast<uint32_t>(std::numeric_limits<int>::max());
+    if (m.tile_h == 0 || m.tile_w == 0 || m.tile_h > MAX_DIM || m.tile_w > MAX_DIM)
+        throw std::runtime_error("Invalid tile dimension in HND4 header");
+    (void)checked_cube_samples(m.d0, m.d1, m.d2, max_samples);
 
     uint32_t dims[3] = {m.d0, m.d1, m.d2};
     m.B = static_cast<int>(dims[m.spec_axis]);
@@ -881,6 +922,17 @@ static ParsedHnd4Meta parse_hnd4_meta(const uint8_t* data, size_t len, uint64_t 
         throw std::runtime_error("Invalid HND4 tile grid");
     uint64_t n_tiles = static_cast<uint64_t>(m.n_ty) * m.n_tx;
     if (n_tiles > 65536ULL) throw std::runtime_error("Excessive HND4 tile count");
+
+    if (m.flags & FLAG_RAW) {
+        if (m.max_error != 0 || m.spec_len != 0)
+            throw std::runtime_error("Invalid HND4 FLAG_RAW header fields");
+        m.payload_start = HDR4_SIZE;
+        if (verify_crc) {
+            uint32_t c = crc32c_impl(data, HDR4_SIZE - 4, 0u);
+            if (c != m.header_crc) throw std::runtime_error("HND4 raw header CRC32C mismatch!");
+        }
+        return m;
+    }
 
     if (m.spec_len > len - HDR4_SIZE) throw std::runtime_error("Truncated HND4 spectral header");
     size_t idx_bytes = static_cast<size_t>(n_tiles) * TILE_ENTRY_SIZE;
@@ -959,7 +1011,8 @@ static void scatter_tile_to_mem(const int64_t* tile, uint8_t* raw, uint32_t /*d0
 // Streaming file I/O helpers for O(B * tile_h * tile_w) bounded Peak RSS!
 static void extract_tile_from_file(std::ifstream& f, uint32_t /*d0*/, uint32_t d1, uint32_t d2,
                                    uint8_t dt_code, uint8_t spec_axis,
-                                   int B, int y0, int th, int x0, int tw, int64_t* dst) {
+                                   int B, int y0, int th, int x0, int tw, int64_t* dst,
+                                   size_t base_off = 0) {
     size_t itemsize = dtype_size(dt_code);
     size_t tHW = static_cast<size_t>(th) * tw;
     if (spec_axis == 0) {
@@ -968,7 +1021,7 @@ static void extract_tile_from_file(std::ifstream& f, uint32_t /*d0*/, uint32_t d
         if (strip_bytes <= (4ULL << 20)) {
             std::vector<uint8_t> strip(strip_bytes);
             for (int b = 0; b < B; ++b) {
-                size_t off = ((static_cast<size_t>(b) * d1 + y0) * d2) * itemsize;
+                size_t off = base_off + ((static_cast<size_t>(b) * d1 + y0) * d2) * itemsize;
                 f.seekg(static_cast<std::streamoff>(off));
                 f.read(reinterpret_cast<char*>(strip.data()), static_cast<std::streamsize>(strip_bytes));
                 if (!f) throw std::runtime_error("Short read extracting BSQ tile strip");
@@ -982,7 +1035,7 @@ static void extract_tile_from_file(std::ifstream& f, uint32_t /*d0*/, uint32_t d
             std::vector<uint8_t> row_buf(static_cast<size_t>(tw) * itemsize);
             for (int b = 0; b < B; ++b) {
                 for (int y = 0; y < th; ++y) {
-                    size_t off = ((static_cast<size_t>(b) * d1 + (y0 + y)) * d2 + x0) * itemsize;
+                    size_t off = base_off + ((static_cast<size_t>(b) * d1 + (y0 + y)) * d2 + x0) * itemsize;
                     f.seekg(static_cast<std::streamoff>(off));
                     f.read(reinterpret_cast<char*>(row_buf.data()), static_cast<std::streamsize>(row_buf.size()));
                     if (!f) throw std::runtime_error("Short read extracting BSQ tile");
@@ -996,7 +1049,7 @@ static void extract_tile_from_file(std::ifstream& f, uint32_t /*d0*/, uint32_t d
         std::vector<uint8_t> row_buf(static_cast<size_t>(tw) * itemsize);
         for (int y = 0; y < th; ++y) {
             for (int b = 0; b < B; ++b) {
-                size_t off = ((static_cast<size_t>(y0 + y) * d1 + b) * d2 + x0) * itemsize;
+                size_t off = base_off + ((static_cast<size_t>(y0 + y) * d1 + b) * d2 + x0) * itemsize;
                 f.seekg(static_cast<std::streamoff>(off));
                 f.read(reinterpret_cast<char*>(row_buf.data()), static_cast<std::streamsize>(row_buf.size()));
                 if (!f) throw std::runtime_error("Short read extracting BIL tile");
@@ -1008,7 +1061,7 @@ static void extract_tile_from_file(std::ifstream& f, uint32_t /*d0*/, uint32_t d
         // BIP: each spatial row y holds tw contiguous B-vectors!
         std::vector<uint8_t> row_buf(static_cast<size_t>(tw) * B * itemsize);
         for (int y = 0; y < th; ++y) {
-            size_t off = ((static_cast<size_t>(y0 + y) * d1 + x0) * d2) * itemsize;
+            size_t off = base_off + ((static_cast<size_t>(y0 + y) * d1 + x0) * d2) * itemsize;
             f.seekg(static_cast<std::streamoff>(off));
             f.read(reinterpret_cast<char*>(row_buf.data()), static_cast<std::streamsize>(row_buf.size()));
             if (!f) throw std::runtime_error("Short read extracting BIP tile");
@@ -1020,6 +1073,22 @@ static void extract_tile_from_file(std::ifstream& f, uint32_t /*d0*/, uint32_t d
             }
         }
     }
+}
+
+static std::vector<uint8_t> pack_raw_tile_bytes(const int64_t* tile, size_t n_samples, uint8_t dt_code) {
+    size_t itemsize = dtype_size(dt_code);
+    std::vector<uint8_t> out(n_samples * itemsize);
+    for (size_t i = 0; i < n_samples; ++i)
+        write_sample_le(out.data() + i * itemsize, tile[i], dt_code, false);
+    return out;
+}
+
+static std::vector<int64_t> unpack_raw_tile_bytes(const uint8_t* src, size_t n_samples, uint8_t dt_code) {
+    size_t itemsize = dtype_size(dt_code);
+    std::vector<int64_t> out(n_samples);
+    for (size_t i = 0; i < n_samples; ++i)
+        out[i] = read_sample_le(src + i * itemsize, dt_code);
+    return out;
 }
 
 static void scatter_tile_to_file(const int64_t* tile, std::fstream& f, uint32_t /*d0*/, uint32_t d1, uint32_t d2,
@@ -1288,7 +1357,14 @@ static std::vector<uint8_t> encode_hnd4_buffer(const uint8_t* raw_bytes, size_t 
             apply_spectral_forward(work.data(), B, tHW, sm, use_i32_neon, n_threads);
             auto et = encode_tile_layers(work.data(), B, th, tw, opt.levels, opt.base_k, n_stripes, n_threads);
 
-            if (opt.verify) {
+            size_t tile_raw_bytes = orig_tile.size() * itemsize;
+            if (opt.max_error == 0 && et.payload.size() >= tile_raw_bytes && tile_raw_bytes <= 0xFFFFFFFFULL) {
+                // Per-tile stored-raw fallback (layer_bytes[base_k]==0 sentinel, protected by layer_crc[0]!)
+                et.payload = pack_raw_tile_bytes(orig_tile.data(), orig_tile.size(), dt_code);
+                et.layer_bytes.fill(0);
+                et.layer_crc.fill(0);
+                et.layer_crc[0] = crc32c_impl(et.payload.data(), et.payload.size());
+            } else if (opt.verify) {
                 size_t lc = 0;
                 auto dec_w = decode_tile_layers(et.payload.data(), et.payload.size(), B, th, tw,
                                                 opt.levels, opt.base_k, n_stripes, 0, -1,
@@ -1312,22 +1388,38 @@ static std::vector<uint8_t> encode_hnd4_buffer(const uint8_t* raw_bytes, size_t 
         }
     }
 
-    std::vector<uint8_t> idx_buf, hdr;
-    pack_tile_index(idx_buf, index);
-    pack_hnd4_header(hdr, flags, dt_code, sm.spec_code, opt.levels, opt.spec_axis, opt.base_k, n_stripes,
-                     d0, d1, d2, tile_h, tile_w, n_ty, n_tx, opt.max_error, sha,
-                     static_cast<uint32_t>(spec_blob.size()), 0u);
-    uint32_t hcrc = crc32c_impl(hdr.data(), HDR4_SIZE - 4, 0u);
-    hcrc = crc32c_impl(spec_blob.data(), spec_blob.size(), hcrc);
-    hcrc = crc32c_impl(idx_buf.data(), idx_buf.size(), hcrc);
-    std::memcpy(hdr.data() + HDR4_SIZE - 4, &hcrc, 4);
-
     std::vector<uint8_t> out;
-    out.reserve(HDR4_SIZE + spec_blob.size() + idx_buf.size() + all_tile_payloads.size());
-    out.insert(out.end(), hdr.begin(), hdr.end());
-    out.insert(out.end(), spec_blob.begin(), spec_blob.end());
-    out.insert(out.end(), idx_buf.begin(), idx_buf.end());
-    out.insert(out.end(), all_tile_payloads.begin(), all_tile_payloads.end());
+    size_t total_comp_sz = HDR4_SIZE + spec_blob.size() + n_tiles * TILE_ENTRY_SIZE + all_tile_payloads.size();
+    if (opt.max_error == 0 && total_comp_sz >= HDR4_SIZE + n_bytes) {
+        // File-level HND4 FLAG_RAW fallback: never expands beyond raw + 84 B header!
+        uint8_t rflags = static_cast<uint8_t>(FLAG_CRC32C | FLAG_RAW | extra_flags);
+        if (n_tiles > 1) rflags |= FLAG_TILED;
+        std::vector<uint8_t> hdr;
+        pack_hnd4_header(hdr, rflags, dt_code, SPEC_NONE, 0, opt.spec_axis, 0, 1,
+                         d0, d1, d2, tile_h, tile_w, n_ty, n_tx, 0, sha, 0u, 0u);
+        uint32_t hcrc = crc32c_impl(hdr.data(), HDR4_SIZE - 4, 0u);
+        std::memcpy(hdr.data() + HDR4_SIZE - 4, &hcrc, 4);
+        out.reserve(HDR4_SIZE + n_bytes);
+        out.insert(out.end(), hdr.begin(), hdr.end());
+        out.insert(out.end(), raw_bytes, raw_bytes + n_bytes);
+        lut.enabled = false; lut.K = 0;
+    } else {
+        std::vector<uint8_t> idx_buf, hdr;
+        pack_tile_index(idx_buf, index);
+        pack_hnd4_header(hdr, flags, dt_code, sm.spec_code, opt.levels, opt.spec_axis, opt.base_k, n_stripes,
+                         d0, d1, d2, tile_h, tile_w, n_ty, n_tx, opt.max_error, sha,
+                         static_cast<uint32_t>(spec_blob.size()), 0u);
+        uint32_t hcrc = crc32c_impl(hdr.data(), HDR4_SIZE - 4, 0u);
+        hcrc = crc32c_impl(spec_blob.data(), spec_blob.size(), hcrc);
+        hcrc = crc32c_impl(idx_buf.data(), idx_buf.size(), hcrc);
+        std::memcpy(hdr.data() + HDR4_SIZE - 4, &hcrc, 4);
+
+        out.reserve(HDR4_SIZE + spec_blob.size() + idx_buf.size() + all_tile_payloads.size());
+        out.insert(out.end(), hdr.begin(), hdr.end());
+        out.insert(out.end(), spec_blob.begin(), spec_blob.end());
+        out.insert(out.end(), idx_buf.begin(), idx_buf.end());
+        out.insert(out.end(), all_tile_payloads.begin(), all_tile_payloads.end());
+    }
 
     if (st_out) {
         st_out->version = 4; st_out->d0 = d0; st_out->d1 = d1; st_out->d2 = d2;
@@ -1381,33 +1473,70 @@ static DecodedCube decode_hnd4_buffer(const uint8_t* data, size_t len, const Dec
         res.raw_bytes.resize(static_cast<size_t>(m.d0) * m.d1 * m.d2 * itemsize);
     }
 
+    if (m.flags & FLAG_RAW) {
+        size_t full_raw_bytes = static_cast<size_t>(m.d0) * m.d1 * m.d2 * itemsize;
+        if (full_raw_bytes > len - HDR4_SIZE) throw std::runtime_error("Truncated raw HND4 payload");
+        const uint8_t* raw_ptr = data + HDR4_SIZE;
+        if (single_tile) {
+            int y0 = static_cast<int>(ty0 * m.tile_h), th = std::min<int>(static_cast<int>(m.tile_h), m.H - y0);
+            int x0 = static_cast<int>(tx0 * m.tile_w), tw = std::min<int>(static_cast<int>(m.tile_w), m.W - x0);
+            std::vector<int64_t> work(static_cast<size_t>(m.B) * th * tw);
+            extract_tile_from_mem(raw_ptr, m.d0, m.d1, m.d2, m.dt_code, m.spec_axis, m.B, y0, th, x0, tw, work.data());
+            scatter_tile_to_mem(work.data(), res.raw_bytes.data(), res.d0, res.d1, res.d2,
+                                m.dt_code, m.spec_axis, m.B, 0, th, 0, tw, false);
+        } else {
+            std::memcpy(res.raw_bytes.data(), raw_ptr, full_raw_bytes);
+            if (opt.verify_sha) {
+                res.sha_checked = true;
+                res.sha_ok = (sha256_bytes(res.raw_bytes.data(), res.raw_bytes.size()) == m.sha);
+                if (!res.sha_ok) throw std::runtime_error("SHA-256 verification FAILED on raw HND4 decode!");
+            }
+        }
+        return res;
+    }
+
     for (uint32_t ty = ty0; ty < ty1; ++ty) {
         int y0 = static_cast<int>(ty * m.tile_h), th = std::min<int>(static_cast<int>(m.tile_h), m.H - y0);
         for (uint32_t tx = tx0; tx < tx1; ++tx) {
             int x0 = static_cast<int>(tx * m.tile_w), tw = std::min<int>(static_cast<int>(m.tile_w), m.W - x0);
             const auto& e = m.index[static_cast<size_t>(ty) * m.n_tx + tx];
-            // Support truncated files up to stop_layer!
-            size_t need_bytes = 0;
-            for (int k = static_cast<int>(m.base_k); k >= k_target; --k) need_bytes += e.layer_bytes[k];
-            if (e.offset < m.payload_start || e.offset > len || need_bytes > len - e.offset)
-                throw std::runtime_error("Truncated HND4 tile payload");
-            size_t avail = std::min<size_t>(e.tile_bytes, len - e.offset);
-            auto work = decode_tile_layers(data + e.offset, avail, m.B, th, tw,
-                                           m.n_lv, m.base_k, m.n_stripes, opt.stop_layer, opt.max_level,
-                                           e.layer_bytes.data(), e.layer_crc.data(),
-                                           opt.verify_crc, res.crc_layers_verified, n_threads);
-            apply_spectral_inverse(work.data(), m.B, static_cast<size_t>(th) * tw, m.sm, use_i32_neon, n_threads);
-            if (m.lut.enabled) {
-                for (int64_t& v : work) v = apply_hist_lut_inv(v, m.lut);
-            } else if (m.max_error > 0) {
-                for (int64_t& v : work) v = nl_dequant(v, m.max_error, m.dt_code);
+            size_t tile_n = static_cast<size_t>(m.B) * th * tw;
+            size_t tile_raw_bytes = tile_n * itemsize;
+            bool tile_is_raw = (m.max_error == 0 && e.layer_bytes[m.base_k] == 0 && e.tile_bytes == tile_raw_bytes);
+            std::vector<int64_t> work;
+            if (tile_is_raw) {
+                if (e.offset < m.payload_start || e.offset > len || tile_raw_bytes > len - e.offset)
+                    throw std::runtime_error("Truncated raw HND4 tile payload");
+                if (opt.verify_crc) {
+                    if (crc32c_impl(data + e.offset, tile_raw_bytes) != e.layer_crc[0])
+                        throw std::runtime_error("CRC32C mismatch on raw HND4 tile");
+                    res.crc_layers_verified++;
+                }
+                work = unpack_raw_tile_bytes(data + e.offset, tile_n, m.dt_code);
+            } else {
+                // Support truncated files up to stop_layer!
+                size_t need_bytes = 0;
+                for (int k = static_cast<int>(m.base_k); k >= k_target; --k) need_bytes += e.layer_bytes[k];
+                if (e.offset < m.payload_start || e.offset > len || need_bytes > len - e.offset)
+                    throw std::runtime_error("Truncated HND4 tile payload");
+                size_t avail = std::min<size_t>(e.tile_bytes, len - e.offset);
+                work = decode_tile_layers(data + e.offset, avail, m.B, th, tw,
+                                          m.n_lv, m.base_k, m.n_stripes, opt.stop_layer, opt.max_level,
+                                          e.layer_bytes.data(), e.layer_crc.data(),
+                                          opt.verify_crc, res.crc_layers_verified, n_threads);
+                apply_spectral_inverse(work.data(), m.B, static_cast<size_t>(th) * tw, m.sm, use_i32_neon, n_threads);
+                if (m.lut.enabled) {
+                    for (int64_t& v : work) v = apply_hist_lut_inv(v, m.lut);
+                } else if (m.max_error > 0) {
+                    for (int64_t& v : work) v = nl_dequant(v, m.max_error, m.dt_code);
+                }
             }
             if (single_tile) {
                 scatter_tile_to_mem(work.data(), res.raw_bytes.data(), res.d0, res.d1, res.d2,
-                                    m.dt_code, m.spec_axis, m.B, 0, th, 0, tw, !is_lossless);
+                                    m.dt_code, m.spec_axis, m.B, 0, th, 0, tw, !is_lossless && !tile_is_raw);
             } else {
                 scatter_tile_to_mem(work.data(), res.raw_bytes.data(), m.d0, m.d1, m.d2,
-                                    m.dt_code, m.spec_axis, m.B, y0, th, x0, tw, !is_lossless);
+                                    m.dt_code, m.spec_axis, m.B, y0, th, x0, tw, !is_lossless && !tile_is_raw);
             }
         }
     }
@@ -1503,15 +1632,11 @@ std::vector<uint8_t> encode(const uint8_t* raw_bytes, size_t n_bytes,
             blob.insert(blob.end(), raw_bytes, raw_bytes + n_bytes);
         }
     } else {
-        if (opt.d0 == 0 || opt.d1 == 0 || opt.d2 == 0)
-            throw std::runtime_error("Zero dimension in --shape");
-        uint64_t tot64 = static_cast<uint64_t>(opt.d0) * opt.d1;
-        if (tot64 > 512000000ULL || tot64 * opt.d2 > 512000000ULL)
-            throw std::runtime_error("Shape exceeds 512M sample safety cap");
-        if (tot64 * opt.d2 * itemsize != n_bytes)
+        uint64_t tot64 = checked_cube_samples(opt.d0, opt.d1, opt.d2, 512000000ULL);
+        if (tot64 * itemsize != n_bytes)
             throw std::runtime_error("Input byte size (" + std::to_string(n_bytes) +
                                      " B) does not match shape*itemsize (" +
-                                     std::to_string(tot64 * opt.d2 * itemsize) + " B)");
+                                     std::to_string(tot64 * itemsize) + " B)");
         local_st.d0 = opt.d0; local_st.d1 = opt.d1; local_st.d2 = opt.d2;
         local_st.spec_axis = opt.spec_axis;
         bool auto_lut = false;
@@ -1519,7 +1644,7 @@ std::vector<uint8_t> encode(const uint8_t* raw_bytes, size_t n_bytes,
             opt.hist_lut != 0 && (dt_code == DT_I16 || dt_code == DT_U16)) {
             std::array<uint8_t, 8192> hb{};
             scan_hist_bits_mem(raw_bytes, n_bytes, dt_code, hb);
-            auto_lut = build_hist_lut_from_bits(hb, dt_code, static_cast<size_t>(tot64 * opt.d2), opt.hist_lut, 0).enabled;
+            auto_lut = build_hist_lut_from_bits(hb, dt_code, static_cast<size_t>(tot64), opt.hist_lut, 0).enabled;
         }
         if (opt.tile_size > 0 || opt.max_error > 0 || opt.per_layer_crc || auto_lut) {
             blob = encode_hnd4_buffer(raw_bytes, n_bytes, opt, &local_st);
@@ -1565,6 +1690,11 @@ FileInfo inspect(const uint8_t* data, size_t len) {
         fi.max_error = read_le<uint32_t>(data + 40);
         uint32_t spec_len = read_le<uint32_t>(data + 76);
         uint32_t header_crc = read_le<uint32_t>(data + 80);
+        if (fi.flags & FLAG_RAW) {
+            fi.header_crc_checked = true;
+            fi.header_crc_ok = (crc32c_impl(data, HDR4_SIZE - 4, 0u) == header_crc);
+            return fi;
+        }
         uint64_t n_tiles = static_cast<uint64_t>(fi.n_tiles_y) * fi.n_tiles_x;
         if (n_tiles > 0 && n_tiles <= 65536ULL) {
             uint64_t meta_body = static_cast<uint64_t>(spec_len) + n_tiles * TILE_ENTRY_SIZE;
@@ -1598,6 +1728,11 @@ FileInfo inspect_file(const std::string& path) {
     if (!fin) throw std::runtime_error("Short read inspecting HND header");
 
     if (first_read >= HDR4_SIZE && std::memcmp(hdr.data(), MAGIC4, 4) == 0 && hdr[4] == VERSION4) {
+        if (hdr[5] & FLAG_RAW) {
+            FileInfo fi = inspect(hdr.data(), hdr.size());
+            fi.file_bytes = file_sz;
+            return fi;
+        }
         uint32_t n_ty = read_le<uint32_t>(hdr.data() + 32);
         uint32_t n_tx = read_le<uint32_t>(hdr.data() + 36);
         uint32_t spec_len = read_le<uint32_t>(hdr.data() + 76);
@@ -1644,11 +1779,7 @@ EncodeStats encode_file(const std::string& in_path, const std::string& out_path,
     // Streaming O(tile) HND4 file encoder!
     uint8_t dt_code = static_cast<uint8_t>(opt.dtype);
     size_t itemsize = dtype_size(dt_code);
-    if (opt.d0 == 0 || opt.d1 == 0 || opt.d2 == 0) throw std::runtime_error("Zero dimension in --shape");
-    unsigned __int128 tot128 = static_cast<unsigned __int128>(opt.d0) * opt.d1 * opt.d2;
-    if (tot128 > (std::numeric_limits<uint64_t>::max() / itemsize))
-        throw std::runtime_error("Cube byte size overflows 64-bit limit");
-    uint64_t tot64 = static_cast<uint64_t>(tot128);
+    uint64_t tot64 = checked_cube_samples(opt.d0, opt.d1, opt.d2, std::numeric_limits<uint64_t>::max() / itemsize);
 
     std::ifstream fin(in_path, std::ios::binary | std::ios::ate);
     if (!fin) throw std::runtime_error("Cannot open input file: " + in_path);
@@ -1721,7 +1852,7 @@ EncodeStats encode_file(const std::string& in_path, const std::string& out_path,
             extract_tile_from_file(fin, opt.d0, opt.d1, opt.d2, dt_code, opt.spec_axis, B, y0, th, x0, tw, orig_tile.data());
 
             std::vector<int64_t> work = orig_tile;
-            if (!opt.verify) { orig_tile.clear(); orig_tile.shrink_to_fit(); }
+            if (!opt.verify && opt.max_error > 0) { orig_tile.clear(); orig_tile.shrink_to_fit(); }
             if (lut.enabled) {
                 for (int64_t& v : work) v = apply_hist_lut_fwd(v, lut);
             } else if (opt.max_error > 0) {
@@ -1731,7 +1862,13 @@ EncodeStats encode_file(const std::string& in_path, const std::string& out_path,
             auto et = encode_tile_layers(work.data(), B, th, tw, opt.levels, opt.base_k, n_stripes, n_threads);
             work.clear(); work.shrink_to_fit();
 
-            if (opt.verify) {
+            size_t tile_raw_bytes = orig_tile.size() * itemsize;
+            if (opt.max_error == 0 && et.payload.size() >= tile_raw_bytes && tile_raw_bytes <= 0xFFFFFFFFULL) {
+                et.payload = pack_raw_tile_bytes(orig_tile.data(), orig_tile.size(), dt_code);
+                et.layer_bytes.fill(0);
+                et.layer_crc.fill(0);
+                et.layer_crc[0] = crc32c_impl(et.payload.data(), et.payload.size());
+            } else if (opt.verify) {
                 size_t lc = 0;
                 auto dec_w = decode_tile_layers(et.payload.data(), et.payload.size(), B, th, tw,
                                                 opt.levels, opt.base_k, n_stripes, 0, -1,
@@ -1757,27 +1894,56 @@ EncodeStats encode_file(const std::string& in_path, const std::string& out_path,
         }
     }
 
-    uint8_t flags = FLAG_CRC32C;
-    if (n_tiles > 1) flags |= FLAG_TILED;
-    if (opt.max_error > 0) flags |= FLAG_NEAR_LOSSLESS | FLAG_LOSSY;
-    if (lut.enabled) flags |= FLAG_HIST_LUT;
+    if (opt.max_error == 0 && cur_off >= HDR4_SIZE + file_sz) {
+        // File-level HND4 FLAG_RAW fallback: rewrite streaming raw file (strictly <= raw + 84 B!)
+        fout.close();
+        std::ofstream fraw(out_path, std::ios::binary | std::ios::trunc);
+        if (!fraw) throw std::runtime_error("Cannot open output file for raw fallback: " + out_path);
+        uint8_t rflags = FLAG_CRC32C | FLAG_RAW;
+        if (n_tiles > 1) rflags |= FLAG_TILED;
+        std::vector<uint8_t> hdr;
+        pack_hnd4_header(hdr, rflags, dt_code, SPEC_NONE, 0, opt.spec_axis, 0, 1,
+                         opt.d0, opt.d1, opt.d2, tile_h, tile_w, n_ty, n_tx, 0, sha, 0u, 0u);
+        uint32_t hcrc = crc32c_impl(hdr.data(), HDR4_SIZE - 4, 0u);
+        std::memcpy(hdr.data() + HDR4_SIZE - 4, &hcrc, 4);
+        fraw.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+        fin.clear(); fin.seekg(0);
+        std::vector<uint8_t> cbuf(1 << 20);
+        size_t copied = 0;
+        while (copied < file_sz) {
+            size_t chunk = std::min(cbuf.size(), file_sz - copied);
+            fin.read(reinterpret_cast<char*>(cbuf.data()), static_cast<std::streamsize>(chunk));
+            if (!fin) throw std::runtime_error("Short read copying raw HND4 fallback");
+            fraw.write(reinterpret_cast<const char*>(cbuf.data()), static_cast<std::streamsize>(chunk));
+            if (!fraw) throw std::runtime_error("I/O error writing raw HND4 fallback");
+            copied += chunk;
+        }
+        fraw.flush();
+        cur_off = HDR4_SIZE + file_sz;
+        lut.enabled = false; lut.K = 0;
+    } else {
+        uint8_t flags = FLAG_CRC32C;
+        if (n_tiles > 1) flags |= FLAG_TILED;
+        if (opt.max_error > 0) flags |= FLAG_NEAR_LOSSLESS | FLAG_LOSSY;
+        if (lut.enabled) flags |= FLAG_HIST_LUT;
 
-    std::vector<uint8_t> idx_buf, hdr;
-    pack_tile_index(idx_buf, index);
-    pack_hnd4_header(hdr, flags, dt_code, sm.spec_code, opt.levels, opt.spec_axis, opt.base_k, n_stripes,
-                     opt.d0, opt.d1, opt.d2, tile_h, tile_w, n_ty, n_tx, opt.max_error, sha,
-                     static_cast<uint32_t>(spec_blob.size()), 0u);
-    uint32_t hcrc = crc32c_impl(hdr.data(), HDR4_SIZE - 4, 0u);
-    hcrc = crc32c_impl(spec_blob.data(), spec_blob.size(), hcrc);
-    hcrc = crc32c_impl(idx_buf.data(), idx_buf.size(), hcrc);
-    std::memcpy(hdr.data() + HDR4_SIZE - 4, &hcrc, 4);
+        std::vector<uint8_t> idx_buf, hdr;
+        pack_tile_index(idx_buf, index);
+        pack_hnd4_header(hdr, flags, dt_code, sm.spec_code, opt.levels, opt.spec_axis, opt.base_k, n_stripes,
+                         opt.d0, opt.d1, opt.d2, tile_h, tile_w, n_ty, n_tx, opt.max_error, sha,
+                         static_cast<uint32_t>(spec_blob.size()), 0u);
+        uint32_t hcrc = crc32c_impl(hdr.data(), HDR4_SIZE - 4, 0u);
+        hcrc = crc32c_impl(spec_blob.data(), spec_blob.size(), hcrc);
+        hcrc = crc32c_impl(idx_buf.data(), idx_buf.size(), hcrc);
+        std::memcpy(hdr.data() + HDR4_SIZE - 4, &hcrc, 4);
 
-    fout.seekp(0);
-    fout.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
-    if (!spec_blob.empty())
-        fout.write(reinterpret_cast<const char*>(spec_blob.data()), static_cast<std::streamsize>(spec_blob.size()));
-    fout.write(reinterpret_cast<const char*>(idx_buf.data()), static_cast<std::streamsize>(idx_buf.size()));
-    fout.flush();
+        fout.seekp(0);
+        fout.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+        if (!spec_blob.empty())
+            fout.write(reinterpret_cast<const char*>(spec_blob.data()), static_cast<std::streamsize>(spec_blob.size()));
+        fout.write(reinterpret_cast<const char*>(idx_buf.data()), static_cast<std::streamsize>(idx_buf.size()));
+        fout.flush();
+    }
 
     EncodeStats st;
     st.version = 4; st.d0 = opt.d0; st.d1 = opt.d1; st.d2 = opt.d2;
@@ -1822,12 +1988,13 @@ DecodedCube decode_file(const std::string& in_path, const std::string& out_path,
     std::vector<uint8_t> hdr(HDR4_SIZE);
     fin.seekg(0);
     fin.read(reinterpret_cast<char*>(hdr.data()), HDR4_SIZE);
+    bool is_raw4 = (hdr[5] & FLAG_RAW) != 0;
     uint32_t n_ty = read_le<uint32_t>(hdr.data() + 32);
     uint32_t n_tx = read_le<uint32_t>(hdr.data() + 36);
     uint32_t spec_len = read_le<uint32_t>(hdr.data() + 76);
     uint64_t n_tiles = static_cast<uint64_t>(n_ty) * n_tx;
     if (n_tiles == 0 || n_tiles > 65536ULL) throw std::runtime_error("Invalid HND4 tile grid");
-    uint64_t idx_bytes64 = n_tiles * TILE_ENTRY_SIZE;
+    uint64_t idx_bytes64 = is_raw4 ? 0ULL : (n_tiles * TILE_ENTRY_SIZE);
     if (static_cast<uint64_t>(spec_len) > file_sz - HDR4_SIZE ||
         idx_bytes64 > file_sz - HDR4_SIZE - spec_len)
         throw std::runtime_error("Truncated HND4 metadata/index");
@@ -1877,6 +2044,52 @@ DecodedCube decode_file(const std::string& in_path, const std::string& out_path,
         out_total_bytes = static_cast<size_t>(m.d0) * m.d1 * m.d2 * itemsize;
     }
 
+    if (m.flags & FLAG_RAW) {
+        size_t full_raw_bytes = static_cast<size_t>(m.d0) * m.d1 * m.d2 * itemsize;
+        if (full_raw_bytes > file_sz - HDR4_SIZE) throw std::runtime_error("Truncated raw HND4 file payload");
+        if (single_tile) {
+            int y0 = static_cast<int>(ty0 * m.tile_h), th = std::min<int>(static_cast<int>(m.tile_h), m.H - y0);
+            int x0 = static_cast<int>(tx0 * m.tile_w), tw = std::min<int>(static_cast<int>(m.tile_w), m.W - x0);
+            std::vector<int64_t> work(static_cast<size_t>(m.B) * th * tw);
+            extract_tile_from_file(fin, m.d0, m.d1, m.d2, m.dt_code, m.spec_axis, m.B, y0, th, x0, tw, work.data(), HDR4_SIZE);
+            if (!out_path.empty()) {
+                std::fstream fout(out_path, std::ios::binary | std::ios::out | std::ios::in | std::ios::trunc);
+                if (!fout) throw std::runtime_error("Cannot open output file: " + out_path);
+                scatter_tile_to_file(work.data(), fout, res.d0, res.d1, res.d2,
+                                     m.dt_code, m.spec_axis, m.B, 0, th, 0, tw, false);
+                fout.flush();
+            }
+        } else {
+            Sha256 sha;
+            std::ofstream fout;
+            if (!out_path.empty()) {
+                fout.open(out_path, std::ios::binary | std::ios::trunc);
+                if (!fout) throw std::runtime_error("Cannot open output file: " + out_path);
+            }
+            fin.seekg(static_cast<std::streamoff>(HDR4_SIZE));
+            std::vector<uint8_t> cbuf(1 << 20);
+            size_t copied = 0;
+            while (copied < full_raw_bytes) {
+                size_t chunk = std::min(cbuf.size(), full_raw_bytes - copied);
+                fin.read(reinterpret_cast<char*>(cbuf.data()), static_cast<std::streamsize>(chunk));
+                if (!fin) throw std::runtime_error("Short read decoding raw HND4 file");
+                if (opt.verify_sha) sha.update(cbuf.data(), chunk);
+                if (fout.is_open()) {
+                    fout.write(reinterpret_cast<const char*>(cbuf.data()), static_cast<std::streamsize>(chunk));
+                    if (!fout) throw std::runtime_error("I/O error writing raw HND4 decode");
+                }
+                copied += chunk;
+            }
+            if (fout.is_open()) { fout.flush(); fout.close(); }
+            if (opt.verify_sha) {
+                res.sha_checked = true;
+                res.sha_ok = (sha.digest() == m.sha);
+                if (!res.sha_ok) throw std::runtime_error("SHA-256 verification FAILED on raw HND4 decode!");
+            }
+        }
+        return res;
+    }
+
     std::fstream fout;
     if (!out_path.empty()) {
         fout.open(out_path, std::ios::binary | std::ios::out | std::ios::in | std::ios::trunc);
@@ -1904,28 +2117,49 @@ DecodedCube decode_file(const std::string& in_path, const std::string& out_path,
         for (uint32_t tx = tx0; tx < tx1; ++tx) {
             int x0 = static_cast<int>(tx * m.tile_w), tw = std::min<int>(static_cast<int>(m.tile_w), m.W - x0);
             const auto& e = m.index[static_cast<size_t>(ty) * m.n_tx + tx];
-            size_t need_bytes = 0;
-            for (int k = static_cast<int>(m.base_k); k >= k_target; --k) need_bytes += e.layer_bytes[k];
-            if (e.offset < m.payload_start || e.offset > file_sz || need_bytes > file_sz - e.offset)
-                throw std::runtime_error("Truncated HND4 tile payload");
+            size_t tile_n = static_cast<size_t>(m.B) * th * tw;
+            size_t tile_raw_bytes = tile_n * itemsize;
+            bool tile_is_raw = (m.max_error == 0 && e.layer_bytes[m.base_k] == 0 && e.tile_bytes == tile_raw_bytes);
+            std::vector<int64_t> work;
+            if (tile_is_raw) {
+                if (e.offset < m.payload_start || e.offset > file_sz || tile_raw_bytes > file_sz - e.offset)
+                    throw std::runtime_error("Truncated raw HND4 tile payload");
+                std::vector<uint8_t> tbuf(tile_raw_bytes);
+                fin.seekg(static_cast<std::streamoff>(e.offset));
+                if (tile_raw_bytes > 0) {
+                    fin.read(reinterpret_cast<char*>(tbuf.data()), static_cast<std::streamsize>(tile_raw_bytes));
+                    if (!fin) throw std::runtime_error("Short read loading raw HND4 tile");
+                }
+                if (opt.verify_crc) {
+                    if (crc32c_impl(tbuf.data(), tbuf.size()) != e.layer_crc[0])
+                        throw std::runtime_error("CRC32C mismatch on raw HND4 tile");
+                    res.crc_layers_verified++;
+                }
+                work = unpack_raw_tile_bytes(tbuf.data(), tile_n, m.dt_code);
+            } else {
+                size_t need_bytes = 0;
+                for (int k = static_cast<int>(m.base_k); k >= k_target; --k) need_bytes += e.layer_bytes[k];
+                if (e.offset < m.payload_start || e.offset > file_sz || need_bytes > file_sz - e.offset)
+                    throw std::runtime_error("Truncated HND4 tile payload");
 
-            // Seek directly to tile and read ONLY layers down to stop_layer!
-            std::vector<uint8_t> tbuf(need_bytes);
-            fin.seekg(static_cast<std::streamoff>(e.offset));
-            if (need_bytes > 0) {
-                fin.read(reinterpret_cast<char*>(tbuf.data()), static_cast<std::streamsize>(need_bytes));
-                if (!fin) throw std::runtime_error("Short read loading HND4 tile payload");
-            }
-            auto work = decode_tile_layers(tbuf.data(), tbuf.size(), m.B, th, tw,
-                                           m.n_lv, m.base_k, m.n_stripes, opt.stop_layer, opt.max_level,
-                                           e.layer_bytes.data(), e.layer_crc.data(),
-                                           opt.verify_crc, res.crc_layers_verified, n_threads);
-            tbuf.clear(); tbuf.shrink_to_fit();
-            apply_spectral_inverse(work.data(), m.B, static_cast<size_t>(th) * tw, m.sm, use_i32_neon, n_threads);
-            if (m.lut.enabled) {
-                for (int64_t& v : work) v = apply_hist_lut_inv(v, m.lut);
-            } else if (m.max_error > 0) {
-                for (int64_t& v : work) v = nl_dequant(v, m.max_error, m.dt_code);
+                // Seek directly to tile and read ONLY layers down to stop_layer!
+                std::vector<uint8_t> tbuf(need_bytes);
+                fin.seekg(static_cast<std::streamoff>(e.offset));
+                if (need_bytes > 0) {
+                    fin.read(reinterpret_cast<char*>(tbuf.data()), static_cast<std::streamsize>(need_bytes));
+                    if (!fin) throw std::runtime_error("Short read loading HND4 tile payload");
+                }
+                work = decode_tile_layers(tbuf.data(), tbuf.size(), m.B, th, tw,
+                                          m.n_lv, m.base_k, m.n_stripes, opt.stop_layer, opt.max_level,
+                                          e.layer_bytes.data(), e.layer_crc.data(),
+                                          opt.verify_crc, res.crc_layers_verified, n_threads);
+                tbuf.clear(); tbuf.shrink_to_fit();
+                apply_spectral_inverse(work.data(), m.B, static_cast<size_t>(th) * tw, m.sm, use_i32_neon, n_threads);
+                if (m.lut.enabled) {
+                    for (int64_t& v : work) v = apply_hist_lut_inv(v, m.lut);
+                } else if (m.max_error > 0) {
+                    for (int64_t& v : work) v = nl_dequant(v, m.max_error, m.dt_code);
+                }
             }
             if (use_row_strip) {
                 const bool clamp_val = !is_lossless;
@@ -2037,6 +2271,15 @@ int hnd3_encode_buffer(const uint8_t* raw, size_t raw_len, const hnd3_c_encode_o
         o.blind = (opts->blind != 0); o.per_layer_crc = (opts->per_layer_crc != 0);
         o.verify = (opts->verify != 0);
         o.tile_size = opts->tile_size; o.max_error = opts->max_error; o.threads = opts->threads;
+        if (opts->mode_code == 1) o.mode = "full";
+        else if (opts->mode_code == 2) o.mode = "clustered";
+        else if (opts->mode_code == 3) o.mode = "none";
+        else if (opts->mode_code == 0) o.mode = "auto";
+        else { write_err(err_buf, err_buf_len, "Invalid mode_code"); return 1; }
+        if (opts->hist_lut_mode == 0) o.hist_lut = -1;
+        else if (opts->hist_lut_mode == 1) o.hist_lut = 1;
+        else if (opts->hist_lut_mode == 2) o.hist_lut = 0;
+        else { write_err(err_buf, err_buf_len, "Invalid hist_lut_mode"); return 1; }
         auto v = hnd3::encode(raw, raw_len, o);
         uint8_t* p = static_cast<uint8_t*>(std::malloc(std::max<size_t>(1, v.size())));
         if (!p) { write_err(err_buf, err_buf_len, "Out of memory"); return 2; }

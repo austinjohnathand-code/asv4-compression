@@ -32,8 +32,10 @@ jobs:
           brew install zstd
           python3 -m pip install --upgrade numpy scipy numba zstandard
 
-      - name: Build all C++20 targets (0 warnings)
-        run: make all
+      - name: Build all C++20 targets (portable & native)
+        run: |
+          make all PORTABLE=1
+          make clean && make all
 
       - name: Run full test, UBSan, NEON/scalar parity, and fuzz verification
         run: make test
@@ -92,6 +94,12 @@ jobs:
           c.tofile("/tmp/ci_s.raw")
           subprocess.run(["./hnd3", "enc", "/tmp/ci_s.raw", "/tmp/ci_corp_hnd3/v3.hnd3", "--shape", "8,16,16", "--dtype", "i16", "--base-k", "6", "--threads", "1"], check=True)
           subprocess.run(["./hnd3", "enc", "/tmp/ci_s.raw", "/tmp/ci_corp_hnd3/v4.hnd4", "--shape", "8,16,16", "--dtype", "i16", "--base-k", "6", "--tile-size", "8", "--max-error", "2", "--threads", "1"], check=True)
+          u = (rng.integers(0, 64, (8, 16, 16), dtype="<u2") ** 2).astype("<u2"); u.tofile("/tmp/ci_u.raw")
+          subprocess.run(["./hnd3", "enc", "/tmp/ci_u.raw", "/tmp/ci_corp_hnd3/v4_lut1.hnd4", "--shape", "8,16,16", "--dtype", "u16", "--base-k", "6", "--hist-lut", "on", "--threads", "1"], check=True)
+          bm = (np.arange(4 * 32 * 32, dtype=np.int64) % 4100 * 15).reshape(4, 32, 32).astype("<u2"); bm.tofile("/tmp/ci_bm.raw")
+          subprocess.run(["./hnd3", "enc", "/tmp/ci_bm.raw", "/tmp/ci_corp_hnd3/v4_lut2.hnd4", "--shape", "4,32,32", "--dtype", "u16", "--base-k", "0", "--tile-size", "16", "--hist-lut", "on", "--threads", "1"], check=True)
+          rnd = rng.integers(-32768, 32768, (8, 16, 16), dtype="<i2"); rnd.tofile("/tmp/ci_rnd.raw")
+          subprocess.run(["./hnd3", "enc", "/tmp/ci_rnd.raw", "/tmp/ci_corp_hnd3/v4_raw.hnd4", "--shape", "8,16,16", "--dtype", "i16", "--tile-size", "8", "--threads", "1"], check=True)
           open("/tmp/ci_a.raw", "wb").write(b"ASV4 CI fuzz seed! " * 200)
           subprocess.run(["./asv4", "c", "/tmp/ci_a.raw", "/tmp/ci_corp_asv4/t0.asv4", "--level", "3"], check=True)
           for name, tid, w, h, xlen, tlen in [

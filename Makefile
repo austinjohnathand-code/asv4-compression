@@ -3,7 +3,10 @@ AR       ?= ar
 UNAME_S  := $(shell uname -s)
 UNAME_M  := $(shell uname -m)
 
-ifeq ($(UNAME_M),arm64)
+PORTABLE ?= 0
+ifeq ($(PORTABLE),1)
+  ARCH_FLAGS :=
+else ifeq ($(UNAME_M),arm64)
   ARCH_FLAGS := -mcpu=native
 else ifeq ($(UNAME_M),aarch64)
   ARCH_FLAGS := -mcpu=native

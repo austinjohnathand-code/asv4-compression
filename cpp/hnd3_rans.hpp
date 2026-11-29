@@ -293,7 +293,9 @@ static std::vector<uint8_t> pack_rans_stripe(const int64_t* blk, int Bs, int H, 
     }
     bw.flush();
 
-    uint32_t plen = static_cast<uint32_t>(tbuf.size() + 8 + words.size() * 2 + bw.out.size());
+    size_t plen_sz = tbuf.size() + 8 + words.size() * 2 + bw.out.size();
+    if (plen_sz > 0xFFFFFFFFULL) throw std::runtime_error("Base rANS stripe exceeds 4 GiB framing limit");
+    uint32_t plen = static_cast<uint32_t>(plen_sz);
     std::vector<uint8_t> out;
     out.reserve(4 + plen);
     write_le<uint32_t>(out, plen);
@@ -445,8 +447,8 @@ static std::vector<uint8_t> pack_refine_stripe(const int64_t* full_sub, const in
         for (int y = 0; y < H; ++y) {
             for (int x = 0; x < W; ++x) {
                 int64_t pv = prev_sub[idx], fv = full_sub[idx];
-                int64_t amag = (fv >= 0) ? fv : -fv;
-                int bit = static_cast<int>((amag >> p_cur) & 1LL);
+                uint64_t amag = uabs64(fv);
+                int bit = (p_cur < 64) ? static_cast<int>((amag >> p_cur) & 1ULL) : 0;
                 uint8_t c, s; int64_t nv;
                 if (pv == 0) {
                     c = sig_ctx(prev_sub, new_sub, par_sub, has_p, pH, pW, b, y, x, Bs, H, W);
@@ -454,10 +456,11 @@ static std::vector<uint8_t> pack_refine_stripe(const int64_t* full_sub, const in
                     else if (fv > 0) { s = 1; nv = 1; }
                     else             { s = 2; nv = -1; }
                 } else {
-                    int64_t pmag = (pv >= 0) ? pv : -pv;
+                    uint64_t pmag = uabs64(pv);
                     c = (pmag == 1) ? 12 : ((pmag == 2) ? 13 : ((pmag <= 5) ? 14 : 15));
                     s = static_cast<uint8_t>(bit);
-                    nv = (pv > 0) ? ((pv << 1) + bit) : -((pmag << 1) + bit);
+                    uint64_t nmag = (pmag << 1) + static_cast<uint64_t>(bit);
+                    nv = (pv > 0) ? static_cast<int64_t>(nmag) : static_cast<int64_t>(0ULL - nmag);
                 }
                 new_sub[idx] = nv; syms[idx] = s; ctxs[idx] = c; counts[c * 3 + s]++; idx++;
             }
@@ -481,7 +484,9 @@ static std::vector<uint8_t> pack_refine_stripe(const int64_t* full_sub, const in
     words.push_back(static_cast<uint16_t>(state & 0xFFFFu));
     words.push_back(static_cast<uint16_t>((state >> 16) & 0xFFFFu));
 
-    uint32_t plen = static_cast<uint32_t>(tbuf.size() + 4 + words.size() * 2);
+    size_t plen_sz = tbuf.size() + 4 + words.size() * 2;
+    if (plen_sz > 0xFFFFFFFFULL) throw std::runtime_error("Refine rANS stripe exceeds 4 GiB framing limit");
+    uint32_t plen = static_cast<uint32_t>(plen_sz);
     std::vector<uint8_t> out; out.reserve(4 + plen);
     write_le<uint32_t>(out, plen);
     out.insert(out.end(), tbuf.begin(), tbuf.end());
