@@ -44,6 +44,7 @@ struct EncodeOptions {
     bool blind = false;         // blind 1D stride + spectral-axis recovery
     bool verify = true;         // in-memory/streaming round-trip verification before returning
     int8_t hist_lut = -1;       // -1 = auto (sparse 16-bit LUT compaction), 0 = off, 1 = force on
+    int8_t dwt_mask = -1;       // -1 = auto on HND4 (per-band 2D 5/3 DWT bypass), 0 = off, 1 = force HND4 + mask
     int threads = 0;            // 0 = hardware_concurrency()
 };
 
@@ -61,6 +62,8 @@ struct EncodeStats {
     bool verified = false;
     bool hist_lut_used = false;
     uint32_t hist_lut_unique = 0;
+    uint32_t dwt_bands_active = 0;
+    uint32_t dwt_bands_bypassed = 0;
 };
 
 struct DecodeOptions {
@@ -148,6 +151,7 @@ typedef struct hnd3_c_encode_opts {
     int32_t threads;        // 0 = auto
     uint8_t mode_code;      // 0 = auto, 1 = full, 2 = clustered, 3 = none
     uint8_t hist_lut_mode;  // 0 = auto, 1 = on, 2 = off
+    uint8_t dwt_mask_mode;  // 0 = auto, 1 = on, 2 = off
 } hnd3_c_encode_opts;
 
 typedef struct hnd3_c_decode_opts {

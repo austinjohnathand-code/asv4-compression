@@ -22,6 +22,7 @@
 #include <memory>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -155,7 +156,9 @@ constexpr uint8_t VERSION_V3 = 3;
 constexpr uint8_t VERSION = 4;  // v4.0 adds T2_NIBROT (tid=6); decoder accepts v3 and v4
 constexpr uint8_t DEFAULT_WLOG = 27;  // 128 MB window
 constexpr uint8_t TAG_DATA = 0x01;
+constexpr uint8_t TAG_DATA_REF_XOR = 0x02;  // Group payload is XORed lockstep with --ref stream
 constexpr uint8_t TAG_EOF = 0xFF;
+constexpr uint16_t FLAG_REF_DELTA = 0x0001; // 32 B ref_sha256 follows FileHeader; groups may use TAG_DATA_REF_XOR
 
 constexpr uint8_t T0_IDENTITY = 0;
 constexpr uint8_t T1_TRANSPOSE = 1;
@@ -1520,6 +1523,7 @@ struct Config {
     double region_z3_gate = 0.94;
     double min_region_saved_bytes = 262144.0; // Default 256 KB floor (protects binaries)
     double min_numeric_saved_bytes = 131072.0;// 128 KB warm-numeric floor once S_XFORM is active
+    int threads = 0;                          // 0 = auto (up to 4 zstd workers + parallel streams), 1 = single-thread
     bool trace = false;
 };
 
@@ -1758,7 +1762,8 @@ std::pair<std::vector<RegionSpan>, size_t> segment_buffer_dp(
 
 class LazyZstdEncoder {
 public:
-    LazyZstdEncoder(int level, uint8_t wlog) : level_(level), wlog_(wlog) {}
+    LazyZstdEncoder(int level, uint8_t wlog, int workers = 0)
+        : level_(level), wlog_(wlog), workers_(workers) {}
     ~LazyZstdEncoder() { if (cctx_) ZSTD_freeCCtx(cctx_); }
 
     bool is_initialized() const { return cctx_ != nullptr; }
@@ -1815,9 +1820,18 @@ private:
         ZSTD_CCtx_setParameter(cctx_, ZSTD_c_compressionLevel, level_);
         ZSTD_CCtx_setParameter(cctx_, ZSTD_c_enableLongDistanceMatching, 1);
         ZSTD_CCtx_setParameter(cctx_, ZSTD_c_windowLog, wlog_);
+        // Only enable multi-threaded zstd workers on fast levels (<= 6, including auto-capped T2_NIBROT level 3):
+        // on heavy btultra2 levels (> 6) with ZSTD_e_flush, small jobSize causes redundant tree warmup per job!
+        if (workers_ > 1 && level_ <= 6) {
+            size_t r = ZSTD_CCtx_setParameter(cctx_, ZSTD_c_nbWorkers, workers_);
+            if (!ZSTD_isError(r)) {
+                ZSTD_CCtx_setParameter(cctx_, ZSTD_c_jobSize, static_cast<int>(4 * MB));
+            }
+        }
     }
     int level_;
     uint8_t wlog_;
+    int workers_;
     ZSTD_CCtx* cctx_ = nullptr;
 };
 
@@ -1903,19 +1917,86 @@ static std::string sha256_hex(const uint8_t digest[32]) {
     return s;
 }
 
+static void xor_bytes(const uint8_t* __restrict a, const uint8_t* __restrict b,
+                      uint8_t* __restrict dst, size_t n) {
+    for (size_t i = 0; i < n; ++i) dst[i] = static_cast<uint8_t>(a[i] ^ b[i]);
+}
+
+static bool sha256_file_rewind(FILE* f, uint8_t out[32]) {
+    if (fseeko(f, 0, SEEK_SET) != 0) return false;
+    Sha256 sha;
+    std::vector<uint8_t> buf(1 * MB);
+    while (true) {
+        size_t got = std::fread(buf.data(), 1, buf.size(), f);
+        if (got > 0) sha.update(buf.data(), got);
+        if (got < buf.size()) break;
+    }
+    sha.final(out);
+    if (fseeko(f, 0, SEEK_SET) != 0) return false;
+    return true;
+}
+
+static size_t quick_best_sample_size(TwoTierScorer& scorer, const uint8_t* p, size_t n) {
+    size_t best = scorer.zstd1_size(p, n);
+    static constexpr TransformSpec CANDS[4] = {
+        {T1_TRANSPOSE, 2, 0},
+        {T1_TRANSPOSE, 4, 0},
+        {T2_NIBROT, 2, 0},
+        {T2_NIBROT, 4, 0},
+    };
+    for (const auto& sp : CANDS) {
+        size_t sz = scorer.score_spec_l1(p, n, sp);
+        if (sz < best) best = sz;
+    }
+    return best;
+}
+
+static bool should_use_ref_xor(TwoTierScorer& scorer, const uint8_t* raw, const uint8_t* xored, size_t n) {
+    if (n == 0) return false;
+    size_t slen = std::min<size_t>(n, 16384);
+    size_t n_pts = (n >= 4 * slen) ? 4 : 1;
+    size_t raw_tot = 0, xor_tot = 0;
+    for (size_t i = 0; i < n_pts; ++i) {
+        size_t off = (n_pts == 1) ? 0 : ((n - slen) * i) / (n_pts - 1);
+        raw_tot += quick_best_sample_size(scorer, raw + off, slen);
+        xor_tot += quick_best_sample_size(scorer, xored + off, slen);
+    }
+    return xor_tot < static_cast<size_t>(raw_tot * 0.99);
+}
+
 // ---------------------------------------------------------------------------
 // Single-Pass Streaming Encoder & Decoder
 // ---------------------------------------------------------------------------
 
-int run_encode(FILE* fin, FILE* fout, const Config& cfg, const std::string& stats_path) {
+int run_encode(FILE* fin, FILE* fout, const Config& cfg, const std::string& stats_path, FILE* fref = nullptr) {
     auto t_start = std::chrono::steady_clock::now();
 
-    FileHeader fhdr{{'A', 'S', 'V', '3'}, VERSION, cfg.wlog, 0};
-    write_all(fout, &fhdr, sizeof(fhdr));
+    uint16_t hdr_flags = (fref != nullptr) ? FLAG_REF_DELTA : 0;
+    uint8_t ref_digest[32]{};
+    if (fref != nullptr) {
+        if (!sha256_file_rewind(fref, ref_digest)) {
+            std::fprintf(stderr, "Error: --ref must be a seekable regular file\n");
+            return 1;
+        }
+    }
 
-    LazyZstdEncoder c_meta(3, 20);
-    LazyZstdEncoder c_raw(cfg.level, cfg.wlog);
-    LazyZstdEncoder c_xform(cfg.level, cfg.wlog);
+    FileHeader fhdr{{'A', 'S', 'V', '3'}, VERSION, cfg.wlog, hdr_flags};
+    write_all(fout, &fhdr, sizeof(fhdr));
+    uint64_t hdr_total = sizeof(fhdr);
+    if (fref != nullptr) {
+        write_all(fout, ref_digest, 32);
+        hdr_total += 32;
+    }
+
+    int eff_threads = cfg.threads;
+    if (eff_threads <= 0) {
+        eff_threads = static_cast<int>(std::min<unsigned>(4u, std::max<unsigned>(1u, std::thread::hardware_concurrency())));
+    }
+    int zstd_workers = (eff_threads > 1) ? eff_threads : 0;
+
+    LazyZstdEncoder c_meta(3, 20, 0);
+    LazyZstdEncoder c_raw(cfg.level, cfg.wlog, zstd_workers);
+    LazyZstdEncoder c_xform(cfg.level, cfg.wlog, zstd_workers);
 
     TwoTierScorer scorer(cfg.gain_gate);
     TrailingRawIndex raw_index;
@@ -1924,6 +2005,12 @@ int run_encode(FILE* fin, FILE* fout, const Config& cfg, const std::string& stat
     Sha256 sha;
 
     std::vector<uint8_t> in_buf(cfg.flush_group_bytes);
+    std::vector<uint8_t> ref_buf;
+    std::vector<uint8_t> xor_buf;
+    if (fref != nullptr) {
+        ref_buf.resize(cfg.flush_group_bytes);
+        xor_buf.resize(cfg.flush_group_bytes);
+    }
     std::vector<uint8_t> carry;
     std::vector<uint8_t> reg_buf;
     std::vector<uint8_t> xform_scratch;
@@ -1933,15 +2020,22 @@ int run_encode(FILE* fin, FILE* fout, const Config& cfg, const std::string& stat
     std::vector<uint8_t> cm, cr, cx;
 
     TransformSpec active_spec{T0_IDENTITY, 1, 0};
+    TransformSpec locked_spec{T0_IDENTITY, 1, 0};
+    int locked_consec = 0;
+    std::array<float, 256> locked_hist{};
+    bool prev_use_ref_xor = false;
+
     uint64_t total_orig = 0;
-    uint64_t total_comp = sizeof(fhdr);
-    uint64_t tot_meta = 0, tot_raw = 0, tot_xform = 0, tot_framing = sizeof(fhdr);
+    uint64_t total_comp = hdr_total;
+    uint64_t tot_meta = 0, tot_raw = 0, tot_xform = 0, tot_framing = hdr_total;
     uint64_t total_scored = 0;
     uint32_t regions_count = 0;
     uint32_t grp_idx = 0;
+    uint32_t ref_xor_groups = 0;
+    uint32_t total_groups = 0;
     std::map<std::string, uint64_t> bytes_by_t;
 
-    auto flush_group = [&](uint32_t grp_uncomp, bool grp_has_nibrot) {
+    auto flush_group = [&](uint32_t grp_uncomp, bool grp_has_nibrot, uint8_t grp_tag) {
         if (grp_uncomp == 0) return;
         // Dual-stream RSS budget: when both S_RAW and S_XFORM are active, cap uninitialized
         // contexts to (wlog - 1) = 64 MB so total window stays bounded (128 MB simultaneous / 192 MB sequential).
@@ -1963,11 +2057,17 @@ int run_encode(FILE* fin, FILE* fout, const Config& cfg, const std::string& stat
             }
         }
         c_meta.flush_block(meta_raw.data(), meta_raw.size(), cm);
-        c_raw.flush_block(raw_grp.data(), raw_grp.size(), cr);
-        c_xform.flush_block(xform_grp.data(), xform_grp.size(), cx);
+        if (eff_threads > 1 && !raw_grp.empty() && !xform_grp.empty()) {
+            std::thread t_raw([&]() { c_raw.flush_block(raw_grp.data(), raw_grp.size(), cr); });
+            c_xform.flush_block(xform_grp.data(), xform_grp.size(), cx);
+            t_raw.join();
+        } else {
+            c_raw.flush_block(raw_grp.data(), raw_grp.size(), cr);
+            c_xform.flush_block(xform_grp.data(), xform_grp.size(), cx);
+        }
 
         GroupHeader ghdr{
-            TAG_DATA,
+            grp_tag,
             grp_uncomp,
             static_cast<uint32_t>(cm.size()),
             static_cast<uint32_t>(cr.size()),
@@ -2016,30 +2116,67 @@ int run_encode(FILE* fin, FILE* fout, const Config& cfg, const std::string& stat
 
         if (body > 0) {
             const size_t blk_target = std::max(s_unit, (cfg.block_size_bytes / s_unit) * s_unit);
-            size_t pos = 0;
-            while (pos < body) {
-                size_t end = std::min(body, pos + blk_target);
-                size_t blen = end - pos;
-                bool is_last = (end == body);
-                size_t tail = (is_last && is_region_end) ? rem : 0;
+            const size_t n_blks = (body + blk_target - 1) / blk_target;
+            if (eff_threads > 1 && n_blks >= 2) {
+                size_t x_base = xform_grp.size();
+                xform_grp.resize(x_base + body);
+                size_t nw = std::min<size_t>(static_cast<size_t>(eff_threads), n_blks);
+                std::vector<std::thread> ths;
+                ths.reserve(nw > 0 ? nw - 1 : 0);
+                auto run_blk_range = [&](size_t b0, size_t b1) {
+                    std::vector<uint8_t> local_scratch;
+                    for (size_t bi = b0; bi < b1; ++bi) {
+                        size_t pos = bi * blk_target;
+                        size_t blen = std::min(body, pos + blk_target) - pos;
+                        apply_transform_forward(data + pos, xform_grp.data() + x_base + pos, blen, sp, local_scratch);
+                    }
+                };
+                size_t chunk = (n_blks + nw - 1) / nw;
+                for (size_t wi = 1; wi < nw; ++wi) {
+                    size_t b0 = wi * chunk;
+                    size_t b1 = std::min(n_blks, b0 + chunk);
+                    if (b0 < b1) ths.emplace_back(run_blk_range, b0, b1);
+                }
+                run_blk_range(0, std::min(n_blks, chunk));
+                for (auto& t : ths) t.join();
+                if (rem > 0 && is_region_end) raw_grp.insert(raw_grp.end(), data + body, data + n);
+                for (size_t bi = 0; bi < n_blks; ++bi) {
+                    size_t pos = bi * blk_target;
+                    size_t blen = std::min(body, pos + blk_target) - pos;
+                    size_t tail = ((bi + 1 == n_blks) && is_region_end) ? rem : 0;
+                    push_meta(MetaRecord{
+                        static_cast<uint32_t>(blen + tail),
+                        sp.tid, DELTA_NONE, sp.w, sp.h, 0,
+                        static_cast<uint32_t>(tail), 0,
+                    });
+                    emitted += static_cast<uint32_t>(blen + tail);
+                }
+            } else {
+                size_t pos = 0;
+                while (pos < body) {
+                    size_t end = std::min(body, pos + blk_target);
+                    size_t blen = end - pos;
+                    bool is_last = (end == body);
+                    size_t tail = (is_last && is_region_end) ? rem : 0;
 
-                xform_tmp.resize(blen);
-                apply_transform_forward(data + pos, xform_tmp.data(), blen, sp, xform_scratch);
-                xform_grp.insert(xform_grp.end(), xform_tmp.begin(), xform_tmp.end());
-                if (tail > 0) raw_grp.insert(raw_grp.end(), data + body, data + n);
+                    xform_tmp.resize(blen);
+                    apply_transform_forward(data + pos, xform_tmp.data(), blen, sp, xform_scratch);
+                    xform_grp.insert(xform_grp.end(), xform_tmp.begin(), xform_tmp.end());
+                    if (tail > 0) raw_grp.insert(raw_grp.end(), data + body, data + n);
 
-                push_meta(MetaRecord{
-                    static_cast<uint32_t>(blen + tail),
-                    sp.tid,
-                    DELTA_NONE,
-                    sp.w,
-                    sp.h,
-                    0,
-                    static_cast<uint32_t>(tail),
-                    0,
-                });
-                emitted += static_cast<uint32_t>(blen + tail);
-                pos = end;
+                    push_meta(MetaRecord{
+                        static_cast<uint32_t>(blen + tail),
+                        sp.tid,
+                        DELTA_NONE,
+                        sp.w,
+                        sp.h,
+                        0,
+                        static_cast<uint32_t>(tail),
+                        0,
+                    });
+                    emitted += static_cast<uint32_t>(blen + tail);
+                    pos = end;
+                }
             }
             bytes_by_t[sp.name()] += body;
             if (rem > 0 && is_region_end) bytes_by_t["T0"] += rem;
@@ -2061,14 +2198,86 @@ int run_encode(FILE* fin, FILE* fout, const Config& cfg, const std::string& stat
         if (got == 0) break;
         sha.update(in_buf.data(), got);
         total_orig += got;
+        total_groups++;
 
-        if (cfg.trace) std::fprintf(stderr, "[CPP GROUP %u] orig_off=%.1fMB\n", grp_idx++, double(total_orig - got)/MB);
-        auto [regs, scored] = segment_buffer_dp(in_buf.data(), got, scorer, cfg, active_spec, raw_index, fc_state, tot_xform > 0);
+        const uint8_t* work_ptr = in_buf.data();
+        uint8_t grp_tag = TAG_DATA;
+        bool use_ref_xor = false;
+        if (fref != nullptr) {
+            size_t rgot = read_exact(fref, ref_buf.data(), got);
+            if (rgot < got) std::memset(ref_buf.data() + rgot, 0, got - rgot);
+            xor_bytes(in_buf.data(), ref_buf.data(), xor_buf.data(), got);
+            if (should_use_ref_xor(scorer, in_buf.data(), xor_buf.data(), got)) {
+                work_ptr = xor_buf.data();
+                grp_tag = TAG_DATA_REF_XOR;
+                use_ref_xor = true;
+                ref_xor_groups++;
+            }
+            if (use_ref_xor != prev_use_ref_xor) {
+                locked_consec = 0;
+                prev_use_ref_xor = use_ref_xor;
+            }
+        }
+
+        if (cfg.trace) {
+            std::fprintf(stderr, "[CPP GROUP %u] orig_off=%.1fMB%s\n",
+                         grp_idx++, double(total_orig - got)/MB, use_ref_xor ? " [REF_XOR]" : "");
+        }
+
+        // Group-level stationary transform lock (zero wire change!):
+        // After >= 2 consecutive uniform non-T0 flush groups, verify 8 evenly spaced 16 KiB
+        // spot checks (JS < 0.08 + fast_confirm_probe + LDM guard); fall back to full DP on any change!
+        std::vector<RegionSpan> regs;
+        size_t scored = 0;
+        bool used_lock = false;
+        if (locked_consec >= 2 && locked_spec.tid != T0_IDENTITY && got >= 2 * MB &&
+            raw_index.overlap_fraction(work_ptr, got) < cfg.ldm_dup_threshold) {
+            constexpr size_t N_SPOT = 8;
+            constexpr size_t SPOT_LEN = 16384;
+            bool all_ok = true;
+            std::array<float, 256> last_h{};
+            for (size_t si = 0; si < N_SPOT; ++si) {
+                size_t off = ((got - SPOT_LEN) * si) / (N_SPOT - 1);
+                std::array<float, 256> h{};
+                compute_hist256(work_ptr + off, SPOT_LEN, h);
+                if (js_divergence(h, locked_hist) >= cfg.fast_confirm_js_xform) { all_ok = false; break; }
+                auto pr = scorer.fast_confirm_probe(work_ptr + off, SPOT_LEN, locked_spec, h);
+                scored += pr.bytes_scored;
+                if (pr.best_spec != locked_spec) { all_ok = false; break; }
+                last_h = h;
+            }
+            if (all_ok) {
+                regs.push_back({0, got, locked_spec});
+                used_lock = true;
+                locked_hist = last_h;
+                fc_state.last_spec = locked_spec;
+                fc_state.consec_same += 16;
+            } else {
+                locked_consec = 0;
+            }
+        }
+        if (!used_lock) {
+            auto [dp_regs, dp_scored] = segment_buffer_dp(work_ptr, got, scorer, cfg, active_spec, raw_index, fc_state, tot_xform > 0);
+            regs = std::move(dp_regs);
+            scored += dp_scored;
+            if (regs.size() == 1 && regs[0].spec.tid != T0_IDENTITY && got >= 4 * MB) {
+                if (regs[0].spec == locked_spec) {
+                    locked_consec++;
+                } else {
+                    locked_spec = regs[0].spec;
+                    locked_consec = 1;
+                    compute_hist256(work_ptr, std::min<size_t>(got, 65536), locked_hist);
+                }
+            } else {
+                locked_consec = 0;
+                locked_spec = TransformSpec{T0_IDENTITY, 1, 0};
+            }
+        }
         total_scored += scored;
         // Only index bytes actually routed into S_RAW so S_RAW LDM guard reflects true S_RAW history!
         for (const auto& r : regs) {
             if (r.spec.tid == T0_IDENTITY) {
-                raw_index.add_raw(in_buf.data() + r.start, r.end - r.start);
+                raw_index.add_raw(work_ptr + r.start, r.end - r.start);
             }
         }
 
@@ -2079,6 +2288,8 @@ int run_encode(FILE* fin, FILE* fout, const Config& cfg, const std::string& stat
             if (r.spec.tid == T2_NIBROT) grp_has_nibrot = true;
             bool is_first = (ri == 0);
             bool is_last = (ri + 1 == regs.size());
+            // In reference-delta mode, flush tail bytes at every group boundary so grp_uncomp == got lockstep with fref!
+            bool end_region = (!is_last) || (fref != nullptr);
 
             if (!carry.empty() && (!is_first || r.spec != active_spec)) {
                 push_meta(MetaRecord{static_cast<uint32_t>(carry.size()), T0_IDENTITY, DELTA_NONE, 1, 0, 0, 0, 0});
@@ -2093,7 +2304,7 @@ int run_encode(FILE* fin, FILE* fout, const Config& cfg, const std::string& stat
                 active_spec = r.spec;
             }
 
-            const uint8_t* ptr = in_buf.data() + r.start;
+            const uint8_t* ptr = work_ptr + r.start;
             size_t rlen = r.end - r.start;
             if (is_first && !carry.empty()) {
                 reg_buf.clear();
@@ -2101,12 +2312,12 @@ int run_encode(FILE* fin, FILE* fout, const Config& cfg, const std::string& stat
                 reg_buf.insert(reg_buf.end(), carry.begin(), carry.end());
                 reg_buf.insert(reg_buf.end(), ptr, ptr + rlen);
                 carry.clear();
-                grp_emitted += emit_region(reg_buf.data(), reg_buf.size(), r.spec, !is_last);
+                grp_emitted += emit_region(reg_buf.data(), reg_buf.size(), r.spec, end_region);
             } else {
-                grp_emitted += emit_region(ptr, rlen, r.spec, !is_last);
+                grp_emitted += emit_region(ptr, rlen, r.spec, end_region);
             }
         }
-        flush_group(grp_emitted, grp_has_nibrot);
+        flush_group(grp_emitted, grp_has_nibrot, grp_tag);
     }
 
     if (!carry.empty()) {
@@ -2115,7 +2326,7 @@ int run_encode(FILE* fin, FILE* fout, const Config& cfg, const std::string& stat
         bytes_by_t["T0"] += carry.size();
         uint32_t clen = static_cast<uint32_t>(carry.size());
         carry.clear();
-        flush_group(clen, false);
+        flush_group(clen, false, TAG_DATA);
     }
 
     c_meta.finish(cm);
@@ -2164,6 +2375,8 @@ int run_encode(FILE* fin, FILE* fout, const Config& cfg, const std::string& stat
            << "  \"s_xform_bytes\": " << tot_xform << ",\n"
            << "  \"framing_bytes\": " << tot_framing << ",\n"
            << "  \"regions_count\": " << regions_count << ",\n"
+           << "  \"total_groups\": " << total_groups << ",\n"
+           << "  \"ref_xor_groups\": " << ref_xor_groups << ",\n"
            << "  \"scoring_work_mult\": " << work << ",\n"
            << "  \"elapsed_sec\": " << elapsed << ",\n"
            << "  \"sha256\": \"" << sha_str << "\"\n"
@@ -2172,7 +2385,7 @@ int run_encode(FILE* fin, FILE* fout, const Config& cfg, const std::string& stat
     return 0;
 }
 
-int run_decode(FILE* fin, FILE* fout) {
+int run_decode(FILE* fin, FILE* fout, FILE* fref = nullptr) {
     FileHeader fhdr;
     if (read_exact(fin, reinterpret_cast<uint8_t*>(&fhdr), sizeof(fhdr)) != sizeof(fhdr)) {
         ASV3_DEC_ERR("Truncated FileHeader\n");
@@ -2186,12 +2399,33 @@ int run_decode(FILE* fin, FILE* fout) {
         ASV3_DEC_ERR("Invalid ASV3 wlog: %u\n", fhdr.wlog);
         return 1;
     }
+    if ((fhdr.flags & ~FLAG_REF_DELTA) != 0) {
+        ASV3_DEC_ERR("Unsupported ASV4 header flags: 0x%04x\n", fhdr.flags);
+        return 1;
+    }
+    const bool has_ref_delta = (fhdr.flags & FLAG_REF_DELTA) != 0;
+    uint8_t expected_ref_sha[32]{};
+    if (has_ref_delta) {
+        if (fhdr.version < VERSION) {
+            ASV3_DEC_ERR("FLAG_REF_DELTA invalid on v3 stream\n");
+            return 1;
+        }
+        if (read_exact(fin, expected_ref_sha, 32) != 32) {
+            ASV3_DEC_ERR("Truncated reference SHA-256 header\n");
+            return 1;
+        }
+        if (!fref) {
+            ASV3_DEC_ERR("Stream requires --ref <base_file> for reference-delta decoding\n");
+            return 1;
+        }
+    }
 
     LazyZstdDecoder d_meta(20);
     LazyZstdDecoder d_raw(fhdr.wlog);
     LazyZstdDecoder d_xform(fhdr.wlog);
 
     Sha256 sha;
+    Sha256 ref_sha;
     uint64_t total_out = 0;
 
 #ifdef ASV3_FUZZ_BUILD
@@ -2203,7 +2437,7 @@ int run_decode(FILE* fin, FILE* fout) {
 #endif
     std::vector<uint8_t> comp_buf;
     std::vector<uint8_t> meta_q, raw_q, xform_q;
-    std::vector<uint8_t> rec_buf, scratch;
+    std::vector<uint8_t> rec_buf, scratch, ref_grp, xor_out;
 
     auto consume_prefix = [](std::vector<uint8_t>& q, size_t n) {
         if (n == q.size()) {
@@ -2222,7 +2456,12 @@ int run_decode(FILE* fin, FILE* fout) {
             ASV3_DEC_ERR("Unexpected EOF before FileTrailer\n");
             return 1;
         }
-        if (tag == TAG_DATA) {
+        if (tag == TAG_DATA || tag == TAG_DATA_REF_XOR) {
+            const bool is_ref_xor = (tag == TAG_DATA_REF_XOR);
+            if (is_ref_xor && !has_ref_delta) {
+                ASV3_DEC_ERR("TAG_DATA_REF_XOR without FLAG_REF_DELTA\n");
+                return 1;
+            }
             uint32_t lens[5];
             if (read_exact(fin, reinterpret_cast<uint8_t*>(lens), sizeof(lens)) != sizeof(lens)) {
                 ASV3_DEC_ERR("Truncated GroupHeader\n");
@@ -2232,6 +2471,16 @@ int run_decode(FILE* fin, FILE* fout) {
             if (ld != 0) {
                 ASV3_DEC_ERR("Unsupported non-zero S_RESID stream (len=%u)\n", ld);
                 return 1;
+            }
+            if (has_ref_delta) {
+                if (grp_uncomp > MAX_DATA_Q) {
+                    ASV3_DEC_ERR("Reference-delta group length exceeds safety cap (%u > %zu)\n", grp_uncomp, MAX_DATA_Q);
+                    return 1;
+                }
+                ref_grp.resize(grp_uncomp);
+                size_t rgot = read_exact(fref, ref_grp.data(), grp_uncomp);
+                if (rgot > 0) ref_sha.update(ref_grp.data(), rgot);
+                if (rgot < grp_uncomp) std::memset(ref_grp.data() + rgot, 0, grp_uncomp - rgot);
             }
             auto feed = [&](uint32_t len, LazyZstdDecoder& dec, std::vector<uint8_t>& q, size_t cap) -> bool {
                 if (len == 0) return true;
@@ -2251,6 +2500,24 @@ int run_decode(FILE* fin, FILE* fout) {
                 !feed(lx, d_xform, xform_q, MAX_DATA_Q)) {
                 return 1;
             }
+
+            auto emit_out = [&](const uint8_t* ptr, size_t slen, uint64_t off_in_grp) -> bool {
+                if (!is_ref_xor) {
+                    write_all(fout, ptr, slen);
+                    sha.update(ptr, slen);
+                    return true;
+                }
+                if (off_in_grp > grp_uncomp || slen > grp_uncomp - off_in_grp) {
+                    ASV3_DEC_ERR("Reference-delta group overrun (%llu + %zu > %u)\n",
+                                 static_cast<unsigned long long>(off_in_grp), slen, grp_uncomp);
+                    return false;
+                }
+                xor_out.resize(slen);
+                xor_bytes(ptr, ref_grp.data() + off_in_grp, xor_out.data(), slen);
+                write_all(fout, xor_out.data(), slen);
+                sha.update(xor_out.data(), slen);
+                return true;
+            };
 
             size_t m_pos = 0, r_pos = 0, x_pos = 0;
             uint64_t grp_dec = 0;
@@ -2276,8 +2543,7 @@ int run_decode(FILE* fin, FILE* fout) {
                     }
                     const uint8_t* ptr = raw_q.data() + r_pos;
                     r_pos += rec.orig_len;
-                    write_all(fout, ptr, rec.orig_len);
-                    sha.update(ptr, rec.orig_len);
+                    if (!emit_out(ptr, rec.orig_len, grp_dec)) return 1;
                 } else {
                     if (rec.transform_id > T2_NIBROT) {
                         ASV3_DEC_ERR("Corrupt MetaRecord: unknown transform_id %u\n", rec.transform_id);
@@ -2307,13 +2573,11 @@ int run_decode(FILE* fin, FILE* fout) {
                     TransformSpec sp{rec.transform_id, rec.w, rec.h};
                     apply_transform_inverse(xform_q.data() + x_pos, rec_buf.data(), xlen, sp, scratch);
                     x_pos += xlen;
-                    write_all(fout, rec_buf.data(), xlen);
-                    sha.update(rec_buf.data(), xlen);
+                    if (!emit_out(rec_buf.data(), xlen, grp_dec)) return 1;
                     if (rec.tail_len > 0) {
                         const uint8_t* tptr = raw_q.data() + r_pos;
                         r_pos += rec.tail_len;
-                        write_all(fout, tptr, rec.tail_len);
-                        sha.update(tptr, rec.tail_len);
+                        if (!emit_out(tptr, rec.tail_len, grp_dec + xlen)) return 1;
                     }
                 }
                 total_out += rec.orig_len;
@@ -2366,6 +2630,21 @@ int run_decode(FILE* fin, FILE* fout) {
                 ASV3_DEC_ERR("Truncated TrailerTail\n");
                 return 1;
             }
+            if (has_ref_delta) {
+                // Drain any remaining bytes of fref past target EOF so full reference SHA-256 matches!
+                std::vector<uint8_t> rtail(1 * MB);
+                while (true) {
+                    size_t rgot = std::fread(rtail.data(), 1, rtail.size(), fref);
+                    if (rgot > 0) ref_sha.update(rtail.data(), rgot);
+                    if (rgot < rtail.size()) break;
+                }
+                uint8_t actual_ref[32];
+                ref_sha.final(actual_ref);
+                if (std::memcmp(actual_ref, expected_ref_sha, 32) != 0) {
+                    ASV3_DEC_ERR("Reference file SHA-256 mismatch (wrong --ref file?)\n");
+                    return 1;
+                }
+            }
             uint8_t actual[32];
             sha.final(actual);
             if (total_out != ttail.total_orig_size || std::memcmp(actual, ttail.sha256, 32) != 0) {
@@ -2395,7 +2674,7 @@ static bool parse_strict_int(const char* s, int& out) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "Usage: asv3 <c|d> [in|-] [out|-] [--level 1..22] [--block-mb 1..256] [--flush-mb 1..512] [--stats file.json] [--trace]\n");
+        std::fprintf(stderr, "Usage: asv4 <c|d> [in|-] [out|-] [--ref base.bin] [--level 1..22] [--threads 0..64] [--block-mb 1..256] [--flush-mb 1..512] [--stats file.json] [--trace]\n");
         return 1;
     }
     std::string mode = argv[1];
@@ -2405,6 +2684,7 @@ int main(int argc, char** argv) {
     }
     std::string in_path = "-";
     std::string out_path = "-";
+    std::string ref_path;
     std::string stats_path;
     asv3::Config cfg;
 
@@ -2418,6 +2698,15 @@ int main(int argc, char** argv) {
                 return 1;
             }
             cfg.level = lv;
+        } else if (a == "--threads" && i + 1 < argc) {
+            int nt = 0;
+            if (!parse_strict_int(argv[++i], nt) || nt < 0 || nt > 64) {
+                std::fprintf(stderr, "Invalid --threads (expected integer in 0..64)\n");
+                return 1;
+            }
+            cfg.threads = nt;
+        } else if (a == "--ref" && i + 1 < argc) {
+            ref_path = argv[++i];
         } else if (a == "--block-mb" && i + 1 < argc) {
             int bm = 0;
             if (!parse_strict_int(argv[++i], bm) || bm < 1 || bm > 256) {
@@ -2452,14 +2741,20 @@ int main(int argc, char** argv) {
 
     FILE* fin = (in_path == "-") ? stdin : std::fopen(in_path.c_str(), "rb");
     FILE* fout = (out_path == "-") ? stdout : std::fopen(out_path.c_str(), "wb");
-    if (!fin || !fout) {
-        std::fprintf(stderr, "Failed to open input/output file\n");
+    FILE* fref = ref_path.empty() ? nullptr : std::fopen(ref_path.c_str(), "rb");
+    if (!fin || !fout || (!ref_path.empty() && !fref)) {
+        std::fprintf(stderr, "Failed to open input/output/reference file\n");
+        if (fin && in_path != "-") std::fclose(fin);
+        if (fout && out_path != "-") std::fclose(fout);
+        if (fref) std::fclose(fref);
         return 1;
     }
 
-    int rc = (mode == "c") ? asv3::run_encode(fin, fout, cfg, stats_path) : asv3::run_decode(fin, fout);
+    int rc = (mode == "c") ? asv3::run_encode(fin, fout, cfg, stats_path, fref)
+                           : asv3::run_decode(fin, fout, fref);
     if (in_path != "-") std::fclose(fin);
     if (out_path != "-") std::fclose(fout);
+    if (fref) std::fclose(fref);
     return rc;
 }
 #endif  // ASV3_NO_MAIN

@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import struct
 import subprocess
@@ -470,7 +471,8 @@ int main(void) {
             )
             info_ok = subprocess.run([str(HND3_BIN), "info", str(h4b)], capture_output=True, text=True, check=True)
             self.assertIn("HeaderCRC32C=PASS", info_ok.stdout)
-            self.assertIn("flags=0x19", info_ok.stdout)  # FLAG_BLIND(0x01)|FLAG_TILED(0x08)|FLAG_CRC32C(0x10)
+            # FLAG_BLIND(0x01)|FLAG_TILED(0x08)|FLAG_CRC32C(0x10)|FLAG_DWT_MASK(0x80)
+            self.assertIn("flags=0x99", info_ok.stdout)
             subprocess.run([str(HND3_BIN), "dec", str(h4b), str(d16)], check=True, stdout=subprocess.DEVNULL)
             self.assertEqual(r16.read_bytes(), d16.read_bytes())
 
@@ -827,6 +829,188 @@ int main(void) {
                                      capture_output=True, text=True, check=True)
                 self.assertIn("SHA256=PASS", dec.stdout)
                 self.assertEqual(sha256_bytes(out_raw.read_bytes()), exp_sha, f"Golden vector {stem} drifted!")
+
+    def test_hnd4_per_band_dwt_mask_untiled_tiled_progressive_and_real(self):
+        rng = np.random.default_rng(20261129)
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            # 1) Hybrid cube: 4 smooth spatial bands + 12 spatially white bands -> FLAG_DWT_MASK must activate & beat off!
+            B, H, W = 16, 64, 64
+            yy, xx = np.meshgrid(np.linspace(0, 1, H), np.linspace(0, 1, W), indexing="ij")
+            cube = np.zeros((B, H, W), dtype="<i2")
+            for b in range(4):
+                cube[b] = np.round(2000.0 * np.sin((b + 1) * 3.0 * yy) * np.cos((b + 1) * 2.5 * xx)).astype("<i2")
+            for b in range(4, B):
+                cube[b] = rng.integers(-25, 26, size=(H, W), dtype="<i2")
+            raw_p = td / "hybrid.raw"
+            cube.tofile(raw_p)
+
+            for label, extra in [
+                ("untiled_k0", ["--base-k", "0", "--mode", "none"]),
+                ("untiled_k6", ["--base-k", "6", "--mode", "none"]),
+                ("tiled32_k0", ["--tile-size", "32", "--base-k", "0", "--mode", "none", "--stripes", "4"]),
+                ("tiled32_k6", ["--tile-size", "32", "--base-k", "6", "--mode", "none", "--stripes", "4"]),
+            ]:
+                out_on = td / f"{label}_on.hnd4"
+                out_off = td / f"{label}_off.hnd4"
+                dec_on = td / f"{label}_on.raw"
+                p_on = subprocess.run(
+                    [str(HND3_BIN), "enc", str(raw_p), str(out_on), "--shape", f"{B},{H},{W}",
+                     "--dtype", "i16", "--crc", "--dwt-mask", "on", "--threads", "2"] + extra,
+                    capture_output=True, text=True, check=True,
+                )
+                subprocess.run(
+                    [str(HND3_BIN), "enc", str(raw_p), str(out_off), "--shape", f"{B},{H},{W}",
+                     "--dtype", "i16", "--crc", "--dwt-mask", "off", "--threads", "2"] + extra,
+                    capture_output=True, text=True, check=True,
+                )
+                self.assertIn("dwt=4/16", p_on.stdout)
+                self.assertLess(out_on.stat().st_size, out_off.stat().st_size, f"DWT mask should beat off on {label}")
+                info = subprocess.run([str(HND3_BIN), "info", str(out_on)], capture_output=True, text=True, check=True)
+                self.assertIn("HeaderCRC32C=PASS", info.stdout)
+                # Bit 7 (0x80) must be set
+                flags_hex = [tok.split("=")[1] for tok in info.stdout.split() if tok.startswith("flags=")][0]
+                self.assertTrue(int(flags_hex, 16) & 0x80, f"Expected FLAG_DWT_MASK set in {info.stdout}")
+
+                dec = subprocess.run([str(HND3_BIN), "dec", str(out_on), str(dec_on), "--threads", "2"],
+                                     capture_output=True, text=True, check=True)
+                self.assertIn("SHA256=PASS", dec.stdout)
+                self.assertIn("CRC32C=PASS", dec.stdout)
+                self.assertEqual(raw_p.read_bytes(), dec_on.read_bytes())
+
+            # Progressive preview (--stop-layer 3), --max-level 1 (on k=0), and random-access single-tile decode!
+            prev_p = td / "prev.raw"
+            subprocess.run([str(HND3_BIN), "dec", str(td / "tiled32_k6_on.hnd4"), str(prev_p),
+                            "--stop-layer", "3", "--threads", "2"], check=True, stdout=subprocess.DEVNULL)
+            self.assertEqual(prev_p.stat().st_size, raw_p.stat().st_size)
+
+            ml_p = td / "maxlv.raw"
+            subprocess.run([str(HND3_BIN), "dec", str(td / "untiled_k0_on.hnd4"), str(ml_p),
+                            "--max-level", "1", "--threads", "2"], check=True, stdout=subprocess.DEVNULL)
+            self.assertEqual(ml_p.stat().st_size, raw_p.stat().st_size)
+
+            tile_p = td / "tile11.raw"
+            subprocess.run([str(HND3_BIN), "dec", str(td / "tiled32_k6_on.hnd4"), str(tile_p),
+                            "--tile", "1,1", "--threads", "2"], check=True, stdout=subprocess.DEVNULL)
+            got_tile = np.frombuffer(tile_p.read_bytes(), dtype="<i2").reshape(B, 32, 32)
+            np.testing.assert_array_equal(got_tile, cube[:, 32:64, 32:64])
+
+            # 2) All-plain edge case (B_d == 0) and near-lossless with FLAG_DWT_MASK
+            all_noise = rng.integers(-15, 16, size=(8, 48, 48), dtype="<i2")
+            an_raw = td / "all_noise.raw"
+            an_raw.write_bytes(all_noise.tobytes())
+            an_h4 = td / "all_noise.hnd4"
+            an_dec = td / "all_noise_dec.raw"
+            p_an = subprocess.run(
+                [str(HND3_BIN), "enc", str(an_raw), str(an_h4), "--shape", "8,48,48",
+                 "--dtype", "i16", "--mode", "none", "--crc", "--dwt-mask", "on", "--base-k", "4", "--threads", "2"],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn("dwt=0/8", p_an.stdout)
+            subprocess.run([str(HND3_BIN), "dec", str(an_h4), str(an_dec), "--threads", "2"],
+                           check=True, stdout=subprocess.DEVNULL)
+            self.assertEqual(an_raw.read_bytes(), an_dec.read_bytes())
+
+            nl_h4 = td / "hybrid_nl.hnd4"
+            nl_dec = td / "hybrid_nl.raw"
+            subprocess.run(
+                [str(HND3_BIN), "enc", str(raw_p), str(nl_h4), "--shape", f"{B},{H},{W}",
+                 "--dtype", "i16", "--mode", "none", "--max-error", "3", "--dwt-mask", "on", "--threads", "2"],
+                check=True, stdout=subprocess.DEVNULL,
+            )
+            subprocess.run([str(HND3_BIN), "dec", str(nl_h4), str(nl_dec), "--threads", "2"],
+                           check=True, stdout=subprocess.DEVNULL)
+            rec_nl = np.frombuffer(nl_dec.read_bytes(), dtype="<i2").reshape(B, H, W)
+            self.assertLessEqual(int(np.max(np.abs(rec_nl.astype(np.int64) - cube.astype(np.int64)))), 3)
+
+            # 3) Real Indian Pines check (if present)
+            ip_mat = ROOT / "phase0_data" / "Indian_pines.mat"
+            if ip_mat.exists():
+                import scipy.io as sio
+                m = sio.loadmat(str(ip_mat))
+                k = [x for x in m if not x.startswith("__")][0]
+                arr = np.transpose(m[k], (2, 0, 1)).astype("<u2", copy=False)
+                ip_raw = td / "ip.raw"
+                arr.tofile(ip_raw)
+                ip_on = td / "ip_on.hnd4"
+                ip_off = td / "ip_off.hnd4"
+                subprocess.run([str(HND3_BIN), "enc", str(ip_raw), str(ip_on),
+                                "--shape", f"{arr.shape[0]},{arr.shape[1]},{arr.shape[2]}", "--dtype", "u16",
+                                "--tile-size", "128", "--base-k", "0", "--dwt-mask", "on", "--threads", "4"],
+                               check=True, stdout=subprocess.DEVNULL)
+                subprocess.run([str(HND3_BIN), "enc", str(ip_raw), str(ip_off),
+                                "--shape", f"{arr.shape[0]},{arr.shape[1]},{arr.shape[2]}", "--dtype", "u16",
+                                "--tile-size", "128", "--base-k", "0", "--dwt-mask", "off", "--threads", "4"],
+                               check=True, stdout=subprocess.DEVNULL)
+                self.assertLess(ip_on.stat().st_size, ip_off.stat().st_size)
+
+    def test_asv4_ref_delta_unequal_lengths_fallback_and_threads(self):
+        asv4_bin = ROOT / "asv4"
+        if not asv4_bin.exists():
+            self.skipTest("asv4 binary not built")
+        rng = np.random.default_rng(777)
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            # 1) Realistic BF16 weight delta across multiple 1 MiB flush groups (incl. unequal ref lengths!)
+            n_el = 2 * 1024 * 1024  # 4 MiB BF16 (4 flush groups at --flush-mb 1)
+            f32_base = rng.normal(0.0, 0.05, size=n_el).astype(np.float32)
+            bf16_base = (f32_base.view(np.uint32) >> 16).astype("<u2")
+            f32_ft = f32_base.copy()
+            f32_ft[n_el // 2:] += rng.normal(0.0, 1e-4, size=n_el // 2).astype(np.float32)
+            bf16_ft = (f32_ft.view(np.uint32) >> 16).astype("<u2")
+
+            base_p = td / "base.bin"
+            ft_p = td / "ft.bin"
+            base_p.write_bytes(bf16_base.tobytes())
+            ft_p.write_bytes(bf16_ft.tobytes())
+
+            std_out = td / "std.asv4"
+            ref_out = td / "ref.asv4"
+            dec_out = td / "dec.bin"
+            st_p = td / "stats.json"
+            subprocess.run([str(asv4_bin), "c", str(ft_p), str(std_out), "--level", "3", "--flush-mb", "1", "--threads", "2"],
+                           check=True)
+            subprocess.run([str(asv4_bin), "c", str(ft_p), str(ref_out), "--ref", str(base_p),
+                            "--level", "3", "--flush-mb", "1", "--threads", "4", "--stats", str(st_p)],
+                           check=True)
+            subprocess.run([str(asv4_bin), "d", str(ref_out), str(dec_out), "--ref", str(base_p)], check=True)
+            self.assertEqual(ft_p.read_bytes(), dec_out.read_bytes())
+            self.assertLess(ref_out.stat().st_size, std_out.stat().st_size // 3)
+            st = json.loads(st_p.read_text())
+            self.assertEqual(st["ref_xor_groups"], st["total_groups"])
+
+            # 2) Missing --ref and wrong --ref MUST fail cleanly on decode
+            r_miss = subprocess.run([str(asv4_bin), "d", str(ref_out), str(td / "m.bin")], capture_output=True)
+            self.assertNotEqual(r_miss.returncode, 0)
+            r_wrong = subprocess.run([str(asv4_bin), "d", str(ref_out), str(td / "w.bin"), "--ref", str(ft_p)],
+                                     capture_output=True)
+            self.assertNotEqual(r_wrong.returncode, 0)
+
+            # 3) Unequal lengths: target longer than ref AND target shorter than ref (both exact round-trip!)
+            short_ref = td / "short_ref.bin"
+            long_ref = td / "long_ref.bin"
+            short_ref.write_bytes(bf16_base.tobytes()[: 1500000])
+            long_ref.write_bytes(bf16_base.tobytes() + b"\xAB" * 500000)
+            for tag, rp in [("short_ref", short_ref), ("long_ref", long_ref)]:
+                oo = td / f"{tag}.asv4"
+                dd = td / f"{tag}.dec"
+                subprocess.run([str(asv4_bin), "c", str(ft_p), str(oo), "--ref", str(rp),
+                                "--level", "3", "--flush-mb", "1"], check=True)
+                subprocess.run([str(asv4_bin), "d", str(oo), str(dd), "--ref", str(rp)], check=True)
+                self.assertEqual(ft_p.read_bytes(), dd.read_bytes(), f"Unequal length failed for {tag}")
+
+            # 4) Adversarial mismatched ref: must fall back to TAG_DATA (0 ref_xor_groups) with zero regression!
+            unrel_p = td / "unrel.bin"
+            unrel_p.write_bytes(rng.bytes(len(bf16_base.tobytes())))
+            adv_out = td / "adv.asv4"
+            adv_dec = td / "adv.dec"
+            adv_st = td / "adv.json"
+            subprocess.run([str(asv4_bin), "c", str(ft_p), str(adv_out), "--ref", str(unrel_p),
+                            "--level", "3", "--flush-mb", "1", "--stats", str(adv_st)], check=True)
+            subprocess.run([str(asv4_bin), "d", str(adv_out), str(adv_dec), "--ref", str(unrel_p)], check=True)
+            self.assertEqual(ft_p.read_bytes(), adv_dec.read_bytes())
+            self.assertEqual(json.loads(adv_st.read_text())["ref_xor_groups"], 0)
+            self.assertLessEqual(adv_out.stat().st_size, std_out.stat().st_size + 4096)
 
 
 if __name__ == "__main__":

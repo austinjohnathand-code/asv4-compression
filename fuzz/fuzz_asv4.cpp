@@ -23,7 +23,16 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     FILE* fin = fmemopen(const_cast<uint8_t*>(data), size, "rb");
     if (!fin) return 0;
 
-    (void)asv3::run_decode(fin, devnull);
+    (void)asv3::run_decode(fin, devnull, nullptr);
     std::fclose(fin);
+
+    // If FLAG_REF_DELTA (flags bit 0) is set, also fuzz the --ref delta decode path!
+    if (size >= 40 && (data[6] & 0x01)) {
+        FILE* fin2 = fmemopen(const_cast<uint8_t*>(data), size, "rb");
+        FILE* fref = fmemopen(const_cast<uint8_t*>(data), size, "rb");
+        if (fin2 && fref) (void)asv3::run_decode(fin2, devnull, fref);
+        if (fin2) std::fclose(fin2);
+        if (fref) std::fclose(fref);
+    }
     return 0;
 }

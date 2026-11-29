@@ -121,15 +121,15 @@ Both codecs now have dedicated coverage-guided `libFuzzer` harnesses built with 
 
 | Target | Harness | Seeds / Scope | Executed Units | Rate | New Coverage Units | Peak RSS | Findings & Fixes |
 |---|---|---|---:|---:|---:|---:|---|
-| **`HND3` v3 + `HND4` v4** | [`fuzz/fuzz_hnd3.cpp`](fuzz/fuzz_hnd3.cpp) | `v3 k=0/k=6/clust/blind` + `v4 tiled/NL/u16/i32` + **`fmt=1` & `fmt=2` `FLAG_HIST_LUT` seeds**; exercises `inspect`, full decode, progressive preview, random-access tile, **and `verify_crc=false` checksum-bypassed deep parsing** | **81,785** (`46s`) + **47,764** (`26s` LUT pass) | `1,777–1,837/s` | `841` + `1,235` (`1,307` edges / `4,304` features) | `458 MB` | **Caught 1 real UB** in initial pass at exec #24,975 (`__ubsan_handle_mul_overflow_abort` in `ldu_apply_stage` on crafted `cq × tok31`). Fixed via `__int128` + unsigned modular helpers across `LDU`, 5/3 lifting, rANS activity/shift, `dequant_mid`, and `nl_dequant`. **0 crashes/ASan/UBSan/leaks post-fix & across LUT pass.** |
-| **`ASV3` / `ASV4`** | [`fuzz/fuzz_asv4.cpp`](fuzz/fuzz_asv4.cpp) | Seeded across **all 7 transform IDs** (`T0`, `T1`, `T2_XOR`, `T2_ELEM`, `T2_BIT`, `T2_NIBROT`, `T3_2D`) with exact 24-byte `MetaRecord` payloads via `fmemopen()` into `asv3::run_decode` | **164,475** (`31s`) + **120,629** (`26s` exact-record pass) | `4,639–5,305/s` | `535` + `567` | `117 MB` | **0 crashes, 0 ASan errors, 0 UBSan errors, 0 leaks.** |
+| **`HND3` v3 + `HND4` v4** | [`fuzz/fuzz_hnd3.cpp`](fuzz/fuzz_hnd3.cpp) | `v3 k=0/k=6/clust/blind` + `v4 tiled/NL/u16/i32` + `FLAG_HIST_LUT` + **`FLAG_DWT_MASK` (partial, all-plain, tiled, NL) & `FLAG_RAW` + `tests/golden/`**; exercises `inspect`, full decode, progressive preview, random-access tile, **and `verify_crc=false` deep parsing** | **81,785** + **47,764** + **6,183** (`FLAG_DWT_MASK` pass) | `199–1,837/s` | `841` + `1,235` + `465` | `495 MB` | **Caught 1 real UB** in initial pass at exec #24,975 (`__ubsan_handle_mul_overflow_abort` in `ldu_apply_stage`). Fixed via `__int128` + unsigned modular helpers. **0 crashes/ASan/UBSan/leaks post-fix across LUT & DWT-mask passes.** |
+| **`ASV3` / `ASV4`** | [`fuzz/fuzz_asv4.cpp`](fuzz/fuzz_asv4.cpp) | Seeded across **all 7 transform IDs** + **`FLAG_REF_DELTA` (`TAG_DATA_REF_XOR`, exercising both `fref == nullptr` and `fref != nullptr`)** via `fmemopen()` into `asv3::run_decode` | **164,475** + **120,629** + **169,573** (`FLAG_REF_DELTA` pass) | `4,639–5,470/s` | `535` + `567` + `552` | `117 MB` | **0 crashes, 0 ASan errors, 0 UBSan errors, 0 leaks.** |
 
 ---
 
 ## 6. Verification Summary
 
 - `make all` compiles `./asv4`, `./hnd2`, `libhnd3.a`, and `./hnd3` with **0 warnings** under `-Wall -Wextra`.
-- `make test` passes **23/23 unit & integration tests** across `test_phase1.py`, `test_phase2.py`, `test_phase3.py`, and [`test_phase4.py`](test_phase4.py) (tiled BSQ/BIL/BIP ragged edge tiles & tile-row strip decode across `i16`/`u16`/`i32`, `FLAG_HIST_LUT` `fmt=1` sparse `u16`/`i16` & `fmt=2` bitmap `u16` untiled/tiled/progressive-palette/`--blind` + real `Brain_MRI`/`Cells3D` round-trips, dense full-range `±1.9e9` `int32` multi-band UBSan round-trip, random-access single-tile & preview decode, per-header/tile-index/layer CRC32C tamper & truncation checks, guaranteed-$L_\infty$ near-lossless including dtype min/max extremes, blind `HND4` `FLAG_BLIND` preservation, header-only `hnd3 info` CRC32C verification, strict integer/shape CLI validation on both `hnd3` and `asv4`, and standalone C99 `cc -std=c99` linkage against `libhnd3.a`), plus UBSan + portable FIPS 180-4 SHA-256 + ARM64 NEON↔scalar bit-exact parity + 5,000-iteration `libc++`/`libstdc++`-hardened debug fuzz.
+- `make test` passes **27/27 unit & integration tests** across `test_phase1.py`, `test_phase2.py`, `test_phase3.py`, and [`test_phase4.py`](test_phase4.py) (including `FLAG_DWT_MASK` untiled/tiled/progressive/random-access/all-plain/near-lossless/Indian-Pines tests and `ASV4 --ref` multi-group, unequal-length, adversarial zero-regression, missing/wrong-ref rejection, and `--threads` tests, plus UBSan + portable FIPS 180-4 SHA-256 + ARM64 NEON↔scalar bit-exact parity + C99 ABI + golden wire-format vectors + 5,000-iteration debug fuzz).
 - **Post-release audit & v4.0.2–v4.0.3 upgrades**:
   - Fixed a latent signed `int64_t` overflow in `pack_rans_stripe` (`cpp/hnd3_rans.hpp`) on dense full-range `±1.9e9` `int32` cubes by factoring ONE shared `unsigned __int128` activity/EMA helper used identically by encoder and decoder.
   - Hardened `complete_pivoted_ldu` against degenerate/singular pivots and `int32_t` quantization overflows, added `std::endian::little` static check, added `layer_bytes` sum validation and full `ifstream` short-read/64-bit-overflow checks in `encode_file`/`decode_file`.
@@ -159,3 +159,72 @@ Before modifying the entropy coder, we ran a pre-registered ceiling measurement 
 1. **Why `LDU + cjxl` won on `Salinas` (`4.043` vs `4.628`) while losing on `Indian Pines` & `PaviaU`**: Forensic inspection shows **`Salinas.mat` contains `20.80%` exact all-204-band vertical pixel copies (`arr[:, y, x] == arr[:, y-1, x]`)** from nearest-neighbor orthorectification (`AVIRIS` likewise has `13.34%` exact `-50` nodata swath-border pixel copies, while `Indian Pines` and `PaviaU` have `0.00%`). `cjxl`'s Modular LZ77/North predictor codes exact pixel copies near-free, whereas 2D 5/3 wavelets smear them across neighbors.
 2. **Falsified levers**: Plain 2D MED loses to 2D 5/3 on `4/4` real cubes (`+0.05..+0.38 b/s`), and Spectral 5/3 loses to `LDU`-RKLT on `3/4` real cubes (`+0.22..+0.34 b/s`; wins only on low-entropy AVIRIS due to full-LDU lifting noise). Rigid `β=1` Laplace eliminates tiled table bloat (`−0.03` to `−0.29 b/s` on `tile=128`), but trails static tables slightly on untiled `Salinas`/`PaviaU`/`AVIRIS` because tail PCs are Gaussian/zero-inflated rather than pure Laplace.
 3. **Winning lever discovered (`4/4` real scenes)**: **Per-band adaptive 2D 5/3 DWT bypass on spatially white tail PCs** (`47%–96%` of all bands after `LDU`-RKLT!) cuts entropy on **every single real scene** (`−0.058`, `−0.085`, `−0.128`, **`−0.187 b/s` / `−6.2%` on AVIRIS** → `2.837 b/s` `H0`), skips `47–96%` of 2D DWT compute, and collapses `10` wavelet subbands to `1` on bypassed stripes (slashing tiled static-table overhead by up to `8×`).
+
+---
+
+## 8. Phase C1: Per-Band Adaptive 2D 5/3 DWT Bypass (`FLAG_DWT_MASK = 1 << 7`, HND4 v4.1)
+
+Implemented in `HND4` (`--dwt-mask auto|on|off`, default `auto` on `HND4`, `100%` backward-compatible with `HND3 v3` and all pre-existing `HND4` golden vectors):
+- Probes a centered contiguous spatial patch (`min(H, tile_h, 128) × min(W, tile_w, 128)`, capped `≤ 32 MB`) after `LDU`-RKLT and keeps 2D 5/3 lifting only on bands where `H0_dwt < H0_raw − 0.02`.
+- Packs a `ceil(B/8)`-byte bitset inside `spec_bytes` (covered by `HeaderCRC32C`), partitioning stripes cleanly between DWT bands (`ns_d` stripes across `n_subs` subbands) and bypassed plain bands (`ns_p` stripes across `1` subband).
+- **Result: `16/16` modes strictly smaller AND faster to decode (up to `+20.4%`) across all 4 uncropped real hyperspectral cubes** (all SHA-256 + CRC32C bit-exact PASS; `--bench` best-of-3):
+
+| Real Scene | Mode | `DWT` Active | `dwt-mask off` (`b/s` · `Dec`) | **`dwt-mask on` (`b/s` · `Dec`)** | Delta (`b/s` · Dec Speed) |
+|---|---|---:|---:|---:|---:|
+| **Indian Pines** `(200×145×145)` | untiled `k=0` / `k=6` | `91/200` | `6.485` (`145.5`) / `6.561` (`101.4`) | **`6.432`** (`157.8`) / **`6.492`** (`110.2`) | **`−0.053` / `−0.069`** (`+8.5%`) |
+| | `tile=128` `k=0` / `k=6` | `91/200` | `6.734` (`218.0`) / `6.921` (`104.3`) | **`6.607`** (`235.8`) / **`6.732`** (`122.7`) | **`−0.127` / `−0.189`** (`+8.2%` / `+17.6%`) |
+| **Salinas** `(204×512×217)` | untiled `k=0` / `k=6` | `32/204` | `4.660` (`134.2`) / `4.628` (`100.5`) | **`4.604`** (`135.8`) / **`4.576`** (`103.7`) | **`−0.056` / `−0.052`** (`+3.2%`) |
+| | `tile=128` `k=0` / `k=6` | `32/204` | `4.737` (`203.8`) / `4.754` (`128.5`) | **`4.644`** (`216.4`) / **`4.626`** (`134.6`) | **`−0.093` / `−0.128`** (`+6.2%`) |
+| **PaviaU** `(103×610×340)` | untiled `k=0` / `k=6` | `7/103` | `6.340` (`143.5`) / `6.326` (`104.9`) | **`6.272`** (`157.1`) / **`6.262`** (`109.4`) | **`−0.068` / `−0.064`** (`+9.5%`) |
+| | `tile=128` `k=0` / `k=6` | `7/103` | `6.542` (`219.9`) / `6.626` (`113.8`) | **`6.335`** (`252.2`) / **`6.359`** (`131.3`) | **`−0.207` / `−0.267`** (`+14.7%` / `+15.4%`) |
+| **AVIRIS Holdout** `(224×745×398)` | untiled `k=0` / `k=6` | `4/224` | `3.078` (`139.5`) / `2.946` (`110.2`) | **`2.917`** (`148.4`) / **`2.854`** (`116.0`) | **`−0.161` / `−0.092`** (`+6.4%`) |
+| | `tile=128` `k=0` / `k=6` | `4/224` | `3.119` (`193.9`) / `3.052` (`135.0`) | **`2.929`** (`233.4`) / **`2.874`** (`150.0`) | **`−0.190` / `−0.178`** (**`+20.4%`**) |
+
+*Key milestones*: On **AVIRIS**, `HND4 k=6` (`2.854 b/s`) now beats both **`LDU + cjxl 0.13`** (`2.868 b/s`) and **`CCSDS-123 + 3D-rANS`** (`2.889 b/s`), while `tile=128 k=0` cuts the tiling penalty to just **`+0.012 b/s`** at `233.4 MB/s` decode (`+20.4%`). On **Indian Pines**, `HND4 k=0` widens its lossless margin over **CCSDS-123.0-B-2 (Hybrid)** (`6.432 vs 6.544 b/s`, `−0.112 b/s`). On non-hyperspectral 3D controls, `Brain_MRI` cleanly keeps `dwt=10/10` (`0` overhead, byte-identical) while full `Cells3D` (`120×256×256`) composes `FLAG_HIST_LUT + FLAG_DWT_MASK` (`lut=11759, dwt=47/120`), saving another `−0.052` to `−0.067 b/s` with faster decode.
+
+---
+
+## 9. Phase C2: Pre-Registered 30-Scene Unseen NASA AVIRIS Holdout ([`bench/bench_aviris30.py`](bench/bench_aviris30.py))
+
+To answer the in-sample `N=4` critique rigorously, we froze `./hnd3` after Phase C1 and benchmarked **30 pre-registered, strictly unseen full-resolution NASA AVIRIS radiance cubes (`5.2+ GB` total)** drawn deterministically (`seed=20261129`, strictly excluding shard `00003` which holds `aviris_holdout.npy`) from HuggingFace `danjacobellis/aviris_1k_val` (all verified authentic byte-swapped radiance `min = -50` and 100% SHA-256 + CRC32C bit-exact):
+
+| Comparison (`N = 30` Unseen AVIRIS Scenes, Frozen `./hnd3`) | Win Rate | Median Delta (`b/s` · `%`) | Mean Delta | p95 Delta | Best | Worst |
+|---|---:|---:|---:|---:|---:|---:|
+| **`HND4 tile=128 k=6`** vs. Official `Empordà` CCSDS-123 (`P=15` SA) | **26/30 (`86.7%`)** | **`−0.217 b/s` (`−7.44%`)** | `−0.208 b/s` | `+0.016 b/s` | `−0.489 b/s` | `+0.041 b/s` |
+| **`HND4 untiled k=6`** vs. Official `Empordà` CCSDS-123 (`P=15` SA) | **27/30 (`90.0%`)** | **`−0.144 b/s` (`−4.83%`)** | `−0.158 b/s` | `+0.009 b/s` | `−0.400 b/s` | `+0.083 b/s` |
+| **`HND4 untiled k=6`** vs. Official `Empordà` CCSDS-123 (`P=3` SA) | **29/30 (`96.7%`)** | **`−0.188 b/s` (`−6.30%`)** | `−0.192 b/s` | `−0.011 b/s` | `−0.408 b/s` | `+0.055 b/s` |
+| **`HND4 tile=128 k=0`** vs. Official `Empordà` CCSDS-123 (`P=15` SA) | **21/30 (`70.0%`)** | **`−0.056 b/s` (`−2.20%`)** | `−0.053 b/s` | `+0.117 b/s` | `−0.215 b/s` | `+0.165 b/s` |
+| **`HND4 untiled k=0`** vs. Official `Empordà` CCSDS-123 (`P=15` SA) | `12/30` (`40.0%`) | `+0.042 b/s` (`+1.34%`) | `+0.032 b/s` | `+0.247 b/s` | `−0.220 b/s` | `+0.414 b/s` |
+| **`HND4 tile=128 k=6`** vs. `LDU-RKLT + cjxl 0.13 (-d 0 -e 7)` | `5/30` (`16.7%`) | `+0.158 b/s` (`+6.44%`) | `+0.186 b/s` | `+0.461 b/s` | `−0.114 b/s` | `+0.602 b/s` |
+| **`HND4 untiled k=6`** vs. `LDU-RKLT + cjxl 0.13 (-d 0 -e 7)` | `5/30` (`16.7%`) | `+0.256 b/s` (`+10.40%`) | `+0.236 b/s` | `+0.565 b/s` | `−0.133 b/s` | `+0.690 b/s` |
+
+*Aggregate summary (`N=30`)*:
+- **Mean / Median bitrates**: `HND4 t128 k=6` = **`2.758` / `2.908 b/s`** · `HND4 k=6` = `2.808` / `2.895 b/s` · `HND4 t128 k=0` = `2.913` / `3.029 b/s` · `Empordà P=15` = `2.966` / `2.988 b/s` · `Empordà P=3` = `3.000` / `3.021 b/s` · `LDU+cjxl` = `2.572` / `2.569 b/s`.
+- **Generalization of `FLAG_DWT_MASK`**: Bypassed a **median `93.1%` of bands** across all 30 unseen flight lines (`min 77.2%, max 100.0%`). Because static-table overhead collapsed, **tiled `HND4 tile=128 k=6` (`2.758 b/s` mean) actually beat untiled `HND4 k=6` (`2.808 b/s` mean) by `−0.050 b/s`** via per-tile rANS adaptation to swath-border vs. terrain non-stationarity!
+- **Throughput (`N=30` median full-scene disk decode)**: `HND4 t128 k=0` = **`121.9 MB/s`** (`9.4×` faster than `Empordà P=15` `12.9 MB/s`, `3.1×` faster than 16-core `LDU+cjxl` `39.5 MB/s`), `HND4 t128 k=6` = **`91.2 MB/s`** (`7.1×` faster than `Empordà`, `2.3×` faster than `LDU+cjxl`).
+- **Honest gap vs. `LDU + cjxl`**: `HND4` wins on the `5/30` densest, lowest-nodata cubes (by up to `−0.133 b/s`), while `LDU + cjxl` leads by median `0.158 b/s` on diagonal-swath scenes containing large `-50` nodata borders (peaking on scene `18:1` where >70% nodata lets `cjxl` LZ77 hit `0.375` vs. HND4 `0.977` vs. Empordà `1.466 b/s`).
+
+---
+
+## 10. Phase D: `ASV4` (`v4.2`) Throughput Upgrades & Streaming Reference-Delta (`--ref`)
+
+### 10.1 Encode Throughput Speedup (Zero Wire-Format Change)
+Added three zero-wire-change optimizations to [`v3/cpp/asv3.cpp`](v3/cpp/asv3.cpp): (1) **8-point-guarded stationary group lock** (after 2 consecutive uniform non-`T0` 16 MiB groups, checks 8 evenly spaced 16 KiB slices for `D_JS < 0.12` + `fast_confirm_probe` + LDM overlap before skipping full DP, unlocking instantly on any regime change), (2) **block-parallel NEON transforms & parallel `S_RAW`/`S_XFORM` flush-group threads**, and (3) **level-gated multi-threaded `zstd` workers** (`--threads N`, default auto `4T`, active only at `level ≤ 6` including auto-capped `T2_NIBROT` L3 so L19 `btultra2` streams suffer zero worker tree-warmup overhead):
+
+| Real Public Dataset (`v3/corpus_real/`) | `v4.1` 1T Enc | **`v4.2` 4T (Default) / 8T L3 Enc** | Size (`v4.2` vs `v4.1`) | Decode (`MB/s`) | Scoring Work |
+|---|---:|---:|---:|---:|---:|
+| **`real_smollm2_bf16.safetensors`** (`269.1 MB`) | `208 MB/s` | **`466.0 MB/s` (`2.24×`) / `517.8 MB/s` (`2.49×`)** | `178.66 MB` (`170.38 MiB`, `−0.06 MiB`) | `900 MB/s` | `0.174×` (`4.9×↓`) |
+| **`real_gpt2_f32.safetensors`** (`548.1 MB`) | `211 MB/s` | **`364.3 MB/s` (`1.73×`)** | `414.05 MB` (`394.87 MiB`, `−0.04 MiB`) | `1,180 MB/s` | `0.519×` (`1.8×↓`) |
+| **`real_mixed_public.bin`** (`297.7 MB`) | `116 MB/s` (L3) | **`161.6 MB/s` (8T L3)** / `4.0 MB/s` (L19) | `86.01 MB` (L19, identical) | `919 MB/s` | `0.932×` |
+| **`real_nyc_taxi_struct104.bin`** (`268.4 MB`) | `113 MB/s` (L3) | **`156.3 MB/s` (8T L3)** / `2.5 MB/s` (L19) | `37.77 MB` (L19, identical) | `908 MB/s` | `0.616×` |
+
+### 10.2 Streaming Reference-Delta Mode (`asv4 c --ref base.bin` / `asv4 d --ref base.bin`)
+Added $O(1)$-RAM lockstep streaming XOR delta (`FLAG_REF_DELTA = 0x0001` + 32 B `ref_sha256` after `FileHeader`, per-group adaptive `TAG_DATA = 0x01` vs. `TAG_DATA_REF_XOR = 0x02`). Because `T2_NIBROT` is bit-linear over GF(2), `T2_NIBROT(w_ft ^ w_base) == T2_NIBROT(w_ft) ^ T2_NIBROT(w_base)` concentrates near-zero sign/exponent deltas automatically while per-group probing guarantees **strictly zero regression** on unrelated references:
+
+| Real LLM Checkpoint Delta Scenario (`--level 3`) | Standalone `ASV4` | **`ASV4 --ref` Delta** | Gain vs. Standalone | `XOR` Groups | Enc / Dec (`MB/s`) | Verified |
+|---|---:|---:|---:|---:|---:|---|
+| **SmolLM2-135M BF16 (`269.1 MB`)**: 50% frozen + 50% SFT (`σ = 1e-4`) | `178.68 MB` (`1.51×`) | **`15.31 MB` (`17.57×`)** | **`11.67×` smaller** | `17/17` | `259.5 / 691.3` | Bit-exact PASS |
+| **SmolLM2-135M BF16 (`269.1 MB`)**: 100% full SFT (`σ = 1e-4`) | `178.68 MB` (`1.51×`) | **`32.12 MB` (`8.38×`)** | **`5.56×` smaller** | `17/17` | `339.7 / 595.2` | Bit-exact PASS |
+| **SmolLM2-135M BF16 (`269.1 MB`)**: 100% full SFT (`σ = 1e-3`) | `178.69 MB` (`1.51×`) | **`85.28 MB` (`3.15×`)** | **`2.10×` smaller** | `17/17` | `260.7 / 563.8` | Bit-exact PASS |
+| **GPT-2 FP32 (`548.1 MB`)**: 100% full SFT (`σ = 1e-4`) | `448.75 MB` (`1.22×`) | **`319.03 MB` (`1.72×`)** | **`1.41×` smaller** | `33/33` | `198.9 / 594.7` | Bit-exact PASS |
+| **Adversarial Control**: SmolLM2 vs. unrelated `real_mixed_public.bin` | `178.67 MB` (`1.51×`) | **`178.67 MB` (`1.51×`)** | **`1.00×` (0% regression)** | **`0/17`** | `349.8 / 548.7` | Bit-exact PASS |

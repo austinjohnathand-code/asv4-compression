@@ -27,8 +27,8 @@ FUZZ_CXX ?= $(shell \
   elif [ -x /usr/local/opt/llvm/bin/clang++ ]; then echo /usr/local/opt/llvm/bin/clang++; \
   else echo clang++; fi)
 
-CXXFLAGS := -O3 -std=c++20 $(ARCH_FLAGS) -Wall -Wextra -I$(ZSTD_PREFIX)/include
-LDFLAGS  := -L$(ZSTD_PREFIX)/lib -Wl,-rpath,$(ZSTD_PREFIX)/lib -lzstd
+CXXFLAGS := -O3 -std=c++20 $(ARCH_FLAGS) -Wall -Wextra -pthread -I$(ZSTD_PREFIX)/include
+LDFLAGS  := -L$(ZSTD_PREFIX)/lib -Wl,-rpath,$(ZSTD_PREFIX)/lib -lzstd -pthread
 HND3_FLAGS := -O3 -std=c++20 $(ARCH_FLAGS) -Iinclude -Wall -Wextra -pthread
 
 HND3_HDRS := include/hnd3.h cpp/hnd3_core.hpp cpp/hnd3_rans.hpp
@@ -67,11 +67,14 @@ v3/cpp/zstd_capi_bench: v3/cpp/zstd_capi_bench.cpp
 	$(CXX) $(CXXFLAGS) $< -o $@ $(LDFLAGS)
 
 # Quick UBSan + portable FIPS 180-4 SHA-256 + NEON/scalar parity + C ABI + fuzz + Phase 1-4 suites
-test: hnd2 libhnd3.a hnd3
+test: asv4 hnd2 libhnd3.a hnd3
 	$(CXX) -O2 -std=c++20 -Wall -Wextra -fsanitize=undefined -fno-sanitize-recover=all \
-	  -DASV3_FORCE_PORTABLE_SHA256 -I$(ZSTD_PREFIX)/include v3/cpp/asv3.cpp -o /tmp/asv4_test $(LDFLAGS)
+	  -DASV3_FORCE_PORTABLE_SHA256 -pthread -I$(ZSTD_PREFIX)/include v3/cpp/asv3.cpp -o /tmp/asv4_test $(LDFLAGS)
 	head -c 262144 v3/cpp/asv3.cpp | /tmp/asv4_test c --level 3 | /tmp/asv4_test d > /dev/null
-	rm -f /tmp/asv4_test
+	/tmp/asv4_test c v3/cpp/asv3.cpp /tmp/asv4_ref_t.asv4 --ref v3/cpp/asv3.cpp --level 3 --flush-mb 1 && \
+	  /tmp/asv4_test d /tmp/asv4_ref_t.asv4 /tmp/asv4_ref_t.out --ref v3/cpp/asv3.cpp && \
+	  cmp -s v3/cpp/asv3.cpp /tmp/asv4_ref_t.out
+	rm -f /tmp/asv4_test /tmp/asv4_ref_t.asv4 /tmp/asv4_ref_t.out
 	$(CXX) -O2 -std=c++20 -Wall -Wextra -fsanitize=undefined -fno-sanitize-recover=all -pthread \
 	  cpp/hnd2.cpp -o /tmp/hnd2_test
 	$(CXX) -O2 -std=c++20 -Iinclude -Wall -Wextra -fsanitize=undefined -fno-sanitize-recover=all \
@@ -91,7 +94,7 @@ fuzz:
 	  -fsanitize=$(FUZZ_SAN) -fno-sanitize-recover=all -pthread \
 	  fuzz/fuzz_hnd3.cpp cpp/hnd3_lib.cpp -o /tmp/fuzz_hnd3
 	$(FUZZ_CXX) -O2 -g -std=c++20 -I$(ZSTD_PREFIX)/include -Wall -Wextra \
-	  -fsanitize=$(FUZZ_SAN) -fno-sanitize-recover=all \
+	  -fsanitize=$(FUZZ_SAN) -fno-sanitize-recover=all -pthread \
 	  fuzz/fuzz_asv4.cpp -o /tmp/fuzz_asv4 $(LDFLAGS)
 	@echo "[BUILT] /tmp/fuzz_hnd3 and /tmp/fuzz_asv4 (sanitizers=$(FUZZ_SAN))"
 

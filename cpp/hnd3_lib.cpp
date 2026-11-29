@@ -86,6 +86,7 @@ static void validate_encode_opts(const EncodeOptions& opt) {
         throw std::runtime_error("Bad --mode (expected auto|full|clustered|none)");
     if (opt.max_error > 1073741823u) throw std::runtime_error("--max-error out of range");
     if (opt.hist_lut < -1 || opt.hist_lut > 1) throw std::runtime_error("Invalid hist_lut option");
+    if (opt.dwt_mask < -1 || opt.dwt_mask > 1) throw std::runtime_error("Invalid dwt_mask option");
 }
 
 // =============================================================================
@@ -323,7 +324,10 @@ static SpectralModel parse_spectral_model(const uint8_t* data, size_t sp_off, si
                                           uint8_t spec_code, int B) {
     SpectralModel m;
     m.spec_code = spec_code;
-    if (spec_code == SPEC_NONE) return m;
+    if (spec_code == SPEC_NONE) {
+        if (spec_len != 0) throw std::runtime_error("Trailing bytes in SPEC_NONE header");
+        return m;
+    }
     size_t sp = sp_off, sp_end = sp_off + spec_len;
     if (sp + 4 > sp_end) throw std::runtime_error("Truncated spectral header");
     int Bs = read_le<uint16_t>(data + sp); sp += 2;
@@ -366,6 +370,131 @@ static void apply_spectral_inverse(int64_t* tile, int B, size_t tHW, const Spect
 }
 
 // =============================================================================
+// Per-Band Adaptive 2D 5/3 DWT Bypass Mask (HND4 FLAG_DWT_MASK)
+// =============================================================================
+static double exact_h0_i64(const int64_t* p, size_t n) {
+    if (n <= 1) return 0.0;
+    int64_t mn = p[0], mx = p[0];
+    for (size_t i = 1; i < n; ++i) {
+        if (p[i] < mn) mn = p[i];
+        if (p[i] > mx) mx = p[i];
+    }
+    if (mn == mx) return 0.0;
+    double inv_n = 1.0 / static_cast<double>(n);
+    double h = 0.0;
+    uint64_t span = static_cast<uint64_t>(mx) - static_cast<uint64_t>(mn);
+    if (span < 4096ULL) {
+        std::vector<uint32_t> cnt(static_cast<size_t>(span) + 1u, 0u);
+        for (size_t i = 0; i < n; ++i) cnt[static_cast<size_t>(p[i] - mn)]++;
+        for (uint32_t c : cnt) {
+            if (c > 0) {
+                double pr = static_cast<double>(c) * inv_n;
+                h -= pr * std::log2(pr);
+            }
+        }
+        return h;
+    }
+    std::vector<int64_t> tmp(p, p + n);
+    std::sort(tmp.begin(), tmp.end());
+    size_t i = 0;
+    while (i < n) {
+        size_t j = i + 1;
+        while (j < n && tmp[j] == tmp[i]) ++j;
+        double pr = static_cast<double>(j - i) * inv_n;
+        h -= pr * std::log2(pr);
+        i = j;
+    }
+    return h;
+}
+
+static void compute_dwt_probe_patch(int B, int H, int W, uint32_t tile_h, uint32_t tile_w,
+                                    int& y0, int& ph, int& x0, int& pw) {
+    ph = std::min<int>(H, std::min<int>(static_cast<int>(tile_h), 128));
+    pw = std::min<int>(W, std::min<int>(static_cast<int>(tile_w), 128));
+    while (static_cast<uint64_t>(B) * ph * pw > 4000000ULL && (ph > 16 || pw > 16)) {
+        if (ph >= pw && ph > 16) ph = std::max(16, ph / 2);
+        else if (pw > 16) pw = std::max(16, pw / 2);
+        else break;
+    }
+    y0 = (H - ph) / 2;
+    x0 = (W - pw) / 2;
+}
+
+static std::vector<uint8_t> compute_band_dwt_mask(const int64_t* patch, int B, int ph, int pw,
+                                                  int H, int W, uint8_t n_lv, int8_t opt_dwt_mask,
+                                                  int n_threads) {
+    std::vector<uint8_t> empty;
+    if (opt_dwt_mask == 0 || n_lv == 0 || B <= 0) return empty;
+    auto plan = build_dwt_plan(ph, pw, n_lv);
+    if (plan.empty()) return empty;
+
+    size_t pHW = static_cast<size_t>(ph) * pw;
+    std::vector<uint8_t> mask(static_cast<size_t>(B), 1u);
+    std::vector<double> gain(static_cast<size_t>(B), 0.0);
+
+    parallel_for(static_cast<size_t>(B), n_threads, [&](size_t b0, size_t b1) {
+        std::vector<int64_t> buf(pHW);
+        for (size_t b = b0; b < b1; ++b) {
+            const int64_t* src = patch + b * pHW;
+            double h_raw = exact_h0_i64(src, pHW);
+            std::memcpy(buf.data(), src, pHW * sizeof(int64_t));
+            dwt53_2d_cube(buf.data(), 1, ph, pw, plan, false, 1);
+            double h_dwt = exact_h0_i64(buf.data(), pHW);
+            // Keep 2D 5/3 DWT only when it genuinely reduces band entropy by > 0.02 b/s
+            if (h_dwt < h_raw - 0.02) {
+                mask[b] = 1u;
+                gain[b] = 0.0;
+            } else {
+                mask[b] = 0u;
+                gain[b] = std::max(0.0, h_dwt - h_raw);
+            }
+        }
+    });
+
+    size_t n_bypass = 0;
+    double est_saved_bits = 0.0;
+    double full_hw = static_cast<double>(H) * static_cast<double>(W);
+    for (int b = 0; b < B; ++b) {
+        if (mask[b] == 0u) {
+            n_bypass++;
+            est_saved_bits += gain[b] * full_hw;
+        }
+    }
+    if (n_bypass == 0) return empty;
+    size_t mask_bytes = (static_cast<size_t>(B) + 7u) >> 3;
+    // In auto mode, require net saving above mask + tiny split-stripe overhead so tiny cubes never regress
+    if (opt_dwt_mask < 0 && est_saved_bits <= static_cast<double>(mask_bytes) * 8.0 + 256.0)
+        return empty;
+    return mask;
+}
+
+static std::vector<uint8_t> pack_dwt_mask_bytes(const std::vector<uint8_t>& mask) {
+    if (mask.empty()) return {};
+    std::vector<uint8_t> out((mask.size() + 7u) >> 3, 0u);
+    for (size_t b = 0; b < mask.size(); ++b) {
+        if (mask[b]) out[b >> 3] |= static_cast<uint8_t>(1u << (b & 7u));
+    }
+    return out;
+}
+
+static inline void compute_split_stripes(int B, int B_d, int B_p, int n_stripes, int& ns_d, int& ns_p) {
+    if (B_d == 0) {
+        ns_d = 0;
+        ns_p = std::max(1, std::min<int>(n_stripes, B_p));
+        return;
+    }
+    if (B_p == 0) {
+        ns_d = std::max(1, std::min<int>(n_stripes, B_d));
+        ns_p = 0;
+        return;
+    }
+    int prop = (n_stripes * B_d + B - 1) / B;
+    if (B_d >= 4) prop += 1;
+    ns_d = std::clamp<int>(prop, 1, std::min<int>(B_d, n_stripes));
+    ns_p = std::max(1, std::min<int>(n_stripes, B_p));
+}
+
+// =============================================================================
 // Per-Tile Wavelet + 16-Stripe rANS + Per-Layer CRC32C Encode/Decode
 // =============================================================================
 struct EncodedTile {
@@ -375,12 +504,210 @@ struct EncodedTile {
 };
 
 static EncodedTile encode_tile_layers(int64_t* tile, int B, int th, int tw,
-                                      uint8_t n_lv, uint8_t base_k, uint8_t n_stripes, int n_threads) {
+                                      uint8_t n_lv, uint8_t base_k, uint8_t n_stripes, int n_threads,
+                                      const std::vector<uint8_t>* dwt_mask = nullptr) {
     EncodedTile et;
     size_t tHW = static_cast<size_t>(th) * tw;
     auto plan = build_dwt_plan(th, tw, n_lv);
-    dwt53_2d_cube(tile, B, th, tw, plan, false, n_threads);
     auto sched = build_c2f_schedule(th, tw, plan);
+
+    if (dwt_mask && !dwt_mask->empty()) {
+        std::vector<int> d_idx, p_idx;
+        d_idx.reserve(B); p_idx.reserve(B);
+        for (int b = 0; b < B; ++b) {
+            if ((*dwt_mask)[static_cast<size_t>(b)]) d_idx.push_back(b);
+            else p_idx.push_back(b);
+        }
+        if (!p_idx.empty()) {
+            int B_d = static_cast<int>(d_idx.size());
+            int B_p = static_cast<int>(p_idx.size());
+            int ns_d = 0, ns_p = 0;
+            compute_split_stripes(B, B_d, B_p, static_cast<int>(n_stripes), ns_d, ns_p);
+            size_t n_subs = (B_d > 0) ? sched.size() : 0u;
+
+            std::vector<std::vector<int64_t>> full_subs(n_subs);
+            if (B_d > 0) {
+                std::vector<int64_t> d_work(static_cast<size_t>(B_d) * tHW);
+                parallel_for(static_cast<size_t>(B_d), n_threads, [&](size_t i0, size_t i1) {
+                    for (size_t di = i0; di < i1; ++di)
+                        std::memcpy(d_work.data() + di * tHW,
+                                    tile + static_cast<size_t>(d_idx[di]) * tHW,
+                                    tHW * sizeof(int64_t));
+                });
+                dwt53_2d_cube(d_work.data(), B_d, th, tw, plan, false, n_threads);
+                for (size_t si = 0; si < n_subs; ++si) {
+                    const auto& sd = sched[si];
+                    int sh = sd.h(), sw = sd.w();
+                    full_subs[si].resize(static_cast<size_t>(B_d) * sh * sw);
+                    parallel_for(static_cast<size_t>(B_d), n_threads, [&](size_t b0, size_t b1) {
+                        for (size_t b = b0; b < b1; ++b) {
+                            const int64_t* pl = d_work.data() + b * tHW;
+                            int64_t* dst = full_subs[si].data() + b * sh * sw;
+                            for (int y = 0; y < sh; ++y)
+                                std::memcpy(dst + static_cast<size_t>(y) * sw,
+                                            pl + static_cast<size_t>(sd.y0 + y) * tw + sd.x0,
+                                            static_cast<size_t>(sw) * sizeof(int64_t));
+                        }
+                    });
+                }
+            }
+
+            std::vector<int64_t> full_plain(static_cast<size_t>(B_p) * tHW);
+            parallel_for(static_cast<size_t>(B_p), n_threads, [&](size_t i0, size_t i1) {
+                for (size_t pi = i0; pi < i1; ++pi)
+                    std::memcpy(full_plain.data() + pi * tHW,
+                                tile + static_cast<size_t>(p_idx[pi]) * tHW,
+                                tHW * sizeof(int64_t));
+            });
+
+            std::vector<std::vector<int64_t>> cur_subs, par_mid;
+            std::vector<int64_t> cur_plain;
+            if (base_k > 0) {
+                cur_subs.resize(n_subs);
+                par_mid.resize(n_subs);
+                for (size_t si = 0; si < n_subs; ++si) {
+                    int p = std::max(0, static_cast<int>(base_k) - sched[si].offset);
+                    const auto& fs = full_subs[si];
+                    cur_subs[si].resize(fs.size());
+                    if (p > 0) {
+                        par_mid[si].resize(fs.size());
+                        for (size_t i = 0; i < fs.size(); ++i) {
+                            int64_t v = fs[i];
+                            uint64_t q = (p < 64) ? (uabs64(v) >> p) : 0ULL;
+                            cur_subs[si][i] = (v >= 0) ? static_cast<int64_t>(q) : static_cast<int64_t>(0ULL - q);
+                            par_mid[si][i] = dequant_mid(cur_subs[si][i], p);
+                        }
+                    } else {
+                        cur_subs[si] = fs;
+                        par_mid[si] = fs;
+                    }
+                }
+                cur_plain.resize(full_plain.size());
+                int p = static_cast<int>(base_k);
+                parallel_for(static_cast<size_t>(B_p), n_threads, [&](size_t i0, size_t i1) {
+                    for (size_t pi = i0; pi < i1; ++pi) {
+                        const int64_t* fs = full_plain.data() + pi * tHW;
+                        int64_t* cs = cur_plain.data() + pi * tHW;
+                        for (size_t i = 0; i < tHW; ++i) {
+                            int64_t v = fs[i];
+                            uint64_t q = (p < 64) ? (uabs64(v) >> p) : 0ULL;
+                            cs[i] = (v >= 0) ? static_cast<int64_t>(q) : static_cast<int64_t>(0ULL - q);
+                        }
+                    }
+                });
+            }
+
+            size_t n_d_tasks = n_subs * static_cast<size_t>(ns_d);
+            size_t n_p_tasks = static_cast<size_t>(ns_p);
+            std::vector<std::vector<uint8_t>> base_blobs(n_d_tasks + n_p_tasks);
+            parallel_for(n_d_tasks + n_p_tasks, n_threads, [&](size_t t0, size_t t1) {
+                for (size_t ti = t0; ti < t1; ++ti) {
+                    if (ti < n_d_tasks) {
+                        size_t si = ti / static_cast<size_t>(ns_d);
+                        int gi = static_cast<int>(ti % static_cast<size_t>(ns_d));
+                        const auto& sd = sched[si];
+                        int b0, b1; stripe_bounds(B_d, ns_d, gi, b0, b1);
+                        int Bs = b1 - b0;
+                        size_t shw = static_cast<size_t>(sd.h()) * sd.w();
+                        const int64_t* cur_ptr = (base_k > 0) ? cur_subs[si].data() : full_subs[si].data();
+                        const int64_t* par = nullptr; int pH = 0, pW = 0;
+                        if (sd.par_idx >= 0) {
+                            pH = sched[sd.par_idx].h(); pW = sched[sd.par_idx].w();
+                            const int64_t* par_base = (base_k > 0) ? par_mid[sd.par_idx].data() : full_subs[sd.par_idx].data();
+                            par = par_base + static_cast<size_t>(b0) * pH * pW;
+                        }
+                        base_blobs[ti] = pack_rans_stripe(cur_ptr + static_cast<size_t>(b0) * shw,
+                                                          Bs, sd.h(), sd.w(), par, pH, pW);
+                    } else {
+                        int gi = static_cast<int>(ti - n_d_tasks);
+                        int b0, b1; stripe_bounds(B_p, ns_p, gi, b0, b1);
+                        int Bs = b1 - b0;
+                        const int64_t* cur_ptr = (base_k > 0) ? cur_plain.data() : full_plain.data();
+                        base_blobs[ti] = pack_rans_stripe(cur_ptr + static_cast<size_t>(b0) * tHW,
+                                                          Bs, th, tw, nullptr, 0, 0);
+                    }
+                }
+            });
+            size_t base_start = et.payload.size();
+            for (const auto& b : base_blobs) et.payload.insert(et.payload.end(), b.begin(), b.end());
+            size_t base_len = et.payload.size() - base_start;
+            if (base_len > 0xFFFFFFFFULL) throw std::runtime_error("HND4 base layer exceeds 4 GiB limit");
+            et.layer_bytes[base_k] = static_cast<uint32_t>(base_len);
+            et.layer_crc[base_k] = crc32c_impl(et.payload.data() + base_start, base_len);
+            par_mid.clear(); par_mid.shrink_to_fit();
+
+            for (int k = static_cast<int>(base_k) - 1; k >= 0; --k) {
+                size_t l_start = et.payload.size();
+                if (B_d > 0) {
+                    for (int lv = 0; lv <= static_cast<int>(plan.size()); ++lv) {
+                        std::vector<size_t> lv_subs;
+                        for (size_t si = 0; si < n_subs; ++si) {
+                            if (sched[si].lv != lv) continue;
+                            int p_prev = std::max(0, (k + 1) - sched[si].offset);
+                            int p_cur  = std::max(0, k - sched[si].offset);
+                            if (p_cur != p_prev) lv_subs.push_back(si);
+                        }
+                        if (lv_subs.empty()) continue;
+                        std::vector<std::vector<int64_t>> next_subs(lv_subs.size());
+                        for (size_t j = 0; j < lv_subs.size(); ++j) next_subs[j].resize(full_subs[lv_subs[j]].size());
+                        size_t rt = lv_subs.size() * static_cast<size_t>(ns_d);
+                        std::vector<std::vector<uint8_t>> rblobs(rt);
+                        parallel_for(rt, n_threads, [&](size_t t0, size_t t1) {
+                            for (size_t ti = t0; ti < t1; ++ti) {
+                                size_t j = ti / static_cast<size_t>(ns_d);
+                                int gi = static_cast<int>(ti % static_cast<size_t>(ns_d));
+                                size_t si = lv_subs[j];
+                                const auto& sd = sched[si];
+                                int b0, b1; stripe_bounds(B_d, ns_d, gi, b0, b1);
+                                int Bs = b1 - b0;
+                                int p_cur = std::max(0, k - sd.offset);
+                                size_t shw = static_cast<size_t>(sd.h()) * sd.w();
+                                const int64_t* par = nullptr; int pH = 0, pW = 0;
+                                if (sd.par_idx >= 0) {
+                                    pH = sched[sd.par_idx].h(); pW = sched[sd.par_idx].w();
+                                    par = cur_subs[sd.par_idx].data() + static_cast<size_t>(b0) * pH * pW;
+                                }
+                                rblobs[ti] = pack_refine_stripe(
+                                    full_subs[si].data() + static_cast<size_t>(b0) * shw,
+                                    cur_subs[si].data()  + static_cast<size_t>(b0) * shw,
+                                    next_subs[j].data()  + static_cast<size_t>(b0) * shw,
+                                    Bs, sd.h(), sd.w(), par, pH, pW, p_cur);
+                            }
+                        });
+                        for (size_t j = 0; j < lv_subs.size(); ++j) cur_subs[lv_subs[j]] = std::move(next_subs[j]);
+                        for (size_t ti = 0; ti < rt; ++ti)
+                            et.payload.insert(et.payload.end(), rblobs[ti].begin(), rblobs[ti].end());
+                    }
+                }
+                // Plain bands refine (offset == 0 => active for every k = base_k - 1 .. 0)
+                {
+                    std::vector<int64_t> next_plain(full_plain.size());
+                    std::vector<std::vector<uint8_t>> pblobs(static_cast<size_t>(ns_p));
+                    parallel_for(static_cast<size_t>(ns_p), n_threads, [&](size_t t0, size_t t1) {
+                        for (size_t gi_s = t0; gi_s < t1; ++gi_s) {
+                            int gi = static_cast<int>(gi_s);
+                            int b0, b1; stripe_bounds(B_p, ns_p, gi, b0, b1);
+                            int Bs = b1 - b0;
+                            pblobs[gi_s] = pack_refine_stripe(
+                                full_plain.data() + static_cast<size_t>(b0) * tHW,
+                                cur_plain.data()  + static_cast<size_t>(b0) * tHW,
+                                next_plain.data() + static_cast<size_t>(b0) * tHW,
+                                Bs, th, tw, nullptr, 0, 0, k);
+                        }
+                    });
+                    cur_plain = std::move(next_plain);
+                    for (const auto& b : pblobs) et.payload.insert(et.payload.end(), b.begin(), b.end());
+                }
+                size_t l_len = et.payload.size() - l_start;
+                if (l_len > 0xFFFFFFFFULL) throw std::runtime_error("HND4 refine layer exceeds 4 GiB limit");
+                et.layer_bytes[k] = static_cast<uint32_t>(l_len);
+                et.layer_crc[k] = crc32c_impl(et.payload.data() + l_start, l_len);
+            }
+            return et;
+        }
+    }
+
+    dwt53_2d_cube(tile, B, th, tw, plan, false, n_threads);
     size_t n_subs = sched.size();
 
     std::vector<std::vector<int64_t>> full_subs(n_subs);
@@ -506,7 +833,8 @@ static std::vector<int64_t> decode_tile_layers(
     uint8_t n_lv, uint8_t base_k, uint8_t n_stripes,
     int stop_layer, int max_level,
     const uint32_t* expected_layer_bytes, const uint32_t* expected_layer_crc,
-    bool verify_crc, size_t& layers_crc_ok, int n_threads) {
+    bool verify_crc, size_t& layers_crc_ok, int n_threads,
+    const std::vector<uint8_t>* dwt_mask = nullptr) {
 
     auto plan = build_dwt_plan(th, tw, n_lv);
     auto sched = build_c2f_schedule(th, tw, plan);
@@ -526,6 +854,221 @@ static std::vector<int64_t> decode_tile_layers(
                 throw std::runtime_error("CRC32C mismatch on HND4 tile layer k=" + std::to_string(k));
             lpos += lb;
             layers_crc_ok++;
+        }
+    }
+
+    if (dwt_mask && !dwt_mask->empty()) {
+        std::vector<int> d_idx, p_idx;
+        d_idx.reserve(B); p_idx.reserve(B);
+        for (int b = 0; b < B; ++b) {
+            if ((*dwt_mask)[static_cast<size_t>(b)]) d_idx.push_back(b);
+            else p_idx.push_back(b);
+        }
+        if (!p_idx.empty()) {
+            int B_d = static_cast<int>(d_idx.size());
+            int B_p = static_cast<int>(p_idx.size());
+            int ns_d = 0, ns_p = 0;
+            compute_split_stripes(B, B_d, B_p, static_cast<int>(n_stripes), ns_d, ns_p);
+            size_t n_d_subs = (B_d > 0) ? n_subs : 0u;
+            size_t n_d_tasks = n_d_subs * static_cast<size_t>(ns_d);
+
+            size_t pos = 0;
+            std::vector<size_t> b_pos(n_d_tasks, 0), b_len(n_d_tasks, 0);
+            for (size_t si = 0; si < n_d_subs; ++si) {
+                if (base_k == 0 && sched[si].lv > lv_cap) continue;
+                for (int gi = 0; gi < ns_d; ++gi) {
+                    size_t ti = si * static_cast<size_t>(ns_d) + static_cast<size_t>(gi);
+                    if (pos + 4 > len) throw std::runtime_error("Truncated base stripe length");
+                    uint32_t plen = read_le<uint32_t>(data + pos); pos += 4;
+                    if (plen > len - pos) throw std::runtime_error("Truncated base stripe payload");
+                    b_pos[ti] = pos; b_len[ti] = plen; pos += plen;
+                }
+            }
+            bool decode_plain_base = !(base_k == 0 && lv_cap < static_cast<int>(plan.size()));
+            std::vector<size_t> p_pos(static_cast<size_t>(ns_p), 0), p_len(static_cast<size_t>(ns_p), 0);
+            if (decode_plain_base) {
+                for (int gi = 0; gi < ns_p; ++gi) {
+                    if (pos + 4 > len) throw std::runtime_error("Truncated plain base stripe length");
+                    uint32_t plen = read_le<uint32_t>(data + pos); pos += 4;
+                    if (plen > len - pos) throw std::runtime_error("Truncated plain base stripe payload");
+                    p_pos[static_cast<size_t>(gi)] = pos;
+                    p_len[static_cast<size_t>(gi)] = plen;
+                    pos += plen;
+                }
+            }
+
+            std::vector<std::vector<int64_t>> cur_subs(n_d_subs);
+            std::vector<std::vector<int64_t>> par_mid((base_k > 0 && B_d > 0) ? n_d_subs : 0u);
+            if (B_d > 0) {
+                for (int lv = 0; lv <= static_cast<int>(plan.size()); ++lv) {
+                    if (base_k == 0 && lv > lv_cap) break;
+                    std::vector<size_t> lv_subs;
+                    for (size_t si = 0; si < n_d_subs; ++si) {
+                        if (sched[si].lv == lv) {
+                            lv_subs.push_back(si);
+                            size_t ssz = static_cast<size_t>(B_d) * sched[si].h() * sched[si].w();
+                            cur_subs[si].assign(ssz, 0);
+                            if (base_k > 0) par_mid[si].assign(ssz, 0);
+                        }
+                    }
+                    size_t lt = lv_subs.size() * static_cast<size_t>(ns_d);
+                    parallel_for(lt, n_threads, [&](size_t t0, size_t t1) {
+                        for (size_t k_idx = t0; k_idx < t1; ++k_idx) {
+                            size_t si = lv_subs[k_idx / static_cast<size_t>(ns_d)];
+                            int gi = static_cast<int>(k_idx % static_cast<size_t>(ns_d));
+                            size_t ti = si * static_cast<size_t>(ns_d) + static_cast<size_t>(gi);
+                            const auto& sd = sched[si];
+                            int b0, b1; stripe_bounds(B_d, ns_d, gi, b0, b1);
+                            int Bs = b1 - b0;
+                            size_t shw = static_cast<size_t>(sd.h()) * sd.w();
+                            int64_t* dst = cur_subs[si].data() + static_cast<size_t>(b0) * shw;
+                            const int64_t* par = nullptr; int pH = 0, pW = 0;
+                            if (sd.par_idx >= 0) {
+                                pH = sched[sd.par_idx].h(); pW = sched[sd.par_idx].w();
+                                const int64_t* par_base = (base_k > 0) ? par_mid[sd.par_idx].data() : cur_subs[sd.par_idx].data();
+                                par = par_base + static_cast<size_t>(b0) * pH * pW;
+                            }
+                            unpack_rans_stripe(data, b_pos[ti], b_len[ti], dst, Bs, sd.h(), sd.w(), par, pH, pW);
+                            if (base_k > 0) {
+                                int64_t* pdst = par_mid[si].data() + static_cast<size_t>(b0) * shw;
+                                size_t cnt = static_cast<size_t>(Bs) * shw;
+                                int p = std::max(0, static_cast<int>(base_k) - sd.offset);
+                                for (size_t i = 0; i < cnt; ++i) pdst[i] = dequant_mid(dst[i], p);
+                            }
+                        }
+                    });
+                }
+                par_mid.clear(); par_mid.shrink_to_fit();
+                for (size_t si = 0; si < n_d_subs; ++si) {
+                    if (cur_subs[si].empty())
+                        cur_subs[si].assign(static_cast<size_t>(B_d) * sched[si].h() * sched[si].w(), 0);
+                }
+            }
+
+            std::vector<int64_t> cur_plain(static_cast<size_t>(B_p) * tHW, 0);
+            if (decode_plain_base) {
+                parallel_for(static_cast<size_t>(ns_p), n_threads, [&](size_t t0, size_t t1) {
+                    for (size_t gi_s = t0; gi_s < t1; ++gi_s) {
+                        int gi = static_cast<int>(gi_s);
+                        int b0, b1; stripe_bounds(B_p, ns_p, gi, b0, b1);
+                        int Bs = b1 - b0;
+                        unpack_rans_stripe(data, p_pos[gi_s], p_len[gi_s],
+                                           cur_plain.data() + static_cast<size_t>(b0) * tHW,
+                                           Bs, th, tw, nullptr, 0, 0);
+                    }
+                });
+            }
+
+            for (int k = static_cast<int>(base_k) - 1; k >= k_target; --k) {
+                if (B_d > 0) {
+                    for (int lv = 0; lv <= static_cast<int>(plan.size()); ++lv) {
+                        std::vector<size_t> lv_subs;
+                        for (size_t si = 0; si < n_d_subs; ++si) {
+                            if (sched[si].lv != lv) continue;
+                            int p_prev = std::max(0, (k + 1) - sched[si].offset);
+                            int p_cur  = std::max(0, k - sched[si].offset);
+                            if (p_cur != p_prev) lv_subs.push_back(si);
+                        }
+                        if (lv_subs.empty()) continue;
+                        size_t rt = lv_subs.size() * static_cast<size_t>(ns_d);
+                        std::vector<size_t> r_pos(rt), r_len(rt);
+                        for (size_t ti = 0; ti < rt; ++ti) {
+                            if (pos + 4 > len) throw std::runtime_error("Truncated refine stripe length");
+                            uint32_t plen = read_le<uint32_t>(data + pos); pos += 4;
+                            if (plen > len - pos) throw std::runtime_error("Truncated refine stripe payload");
+                            r_pos[ti] = pos; r_len[ti] = plen; pos += plen;
+                        }
+                        std::vector<std::vector<int64_t>> next_subs(lv_subs.size());
+                        for (size_t j = 0; j < lv_subs.size(); ++j) next_subs[j].resize(cur_subs[lv_subs[j]].size());
+                        parallel_for(rt, n_threads, [&](size_t t0, size_t t1) {
+                            for (size_t ti = t0; ti < t1; ++ti) {
+                                size_t j = ti / static_cast<size_t>(ns_d);
+                                int gi = static_cast<int>(ti % static_cast<size_t>(ns_d));
+                                size_t si = lv_subs[j];
+                                const auto& sd = sched[si];
+                                int b0, b1; stripe_bounds(B_d, ns_d, gi, b0, b1);
+                                int Bs = b1 - b0;
+                                size_t shw = static_cast<size_t>(sd.h()) * sd.w();
+                                const int64_t* par = nullptr; int pH = 0, pW = 0;
+                                if (sd.par_idx >= 0) {
+                                    pH = sched[sd.par_idx].h(); pW = sched[sd.par_idx].w();
+                                    par = cur_subs[sd.par_idx].data() + static_cast<size_t>(b0) * pH * pW;
+                                }
+                                unpack_refine_stripe(data, r_pos[ti], r_len[ti],
+                                                     cur_subs[si].data() + static_cast<size_t>(b0) * shw,
+                                                     next_subs[j].data() + static_cast<size_t>(b0) * shw,
+                                                     Bs, sd.h(), sd.w(), par, pH, pW);
+                            }
+                        });
+                        for (size_t j = 0; j < lv_subs.size(); ++j) cur_subs[lv_subs[j]] = std::move(next_subs[j]);
+                    }
+                }
+                // Plain bands refine
+                {
+                    std::vector<size_t> pr_pos(static_cast<size_t>(ns_p)), pr_len(static_cast<size_t>(ns_p));
+                    for (int gi = 0; gi < ns_p; ++gi) {
+                        if (pos + 4 > len) throw std::runtime_error("Truncated plain refine stripe length");
+                        uint32_t plen = read_le<uint32_t>(data + pos); pos += 4;
+                        if (plen > len - pos) throw std::runtime_error("Truncated plain refine stripe payload");
+                        pr_pos[static_cast<size_t>(gi)] = pos;
+                        pr_len[static_cast<size_t>(gi)] = plen;
+                        pos += plen;
+                    }
+                    std::vector<int64_t> next_plain(cur_plain.size());
+                    parallel_for(static_cast<size_t>(ns_p), n_threads, [&](size_t t0, size_t t1) {
+                        for (size_t gi_s = t0; gi_s < t1; ++gi_s) {
+                            int gi = static_cast<int>(gi_s);
+                            int b0, b1; stripe_bounds(B_p, ns_p, gi, b0, b1);
+                            int Bs = b1 - b0;
+                            unpack_refine_stripe(data, pr_pos[gi_s], pr_len[gi_s],
+                                                 cur_plain.data() + static_cast<size_t>(b0) * tHW,
+                                                 next_plain.data() + static_cast<size_t>(b0) * tHW,
+                                                 Bs, th, tw, nullptr, 0, 0);
+                        }
+                    });
+                    cur_plain = std::move(next_plain);
+                }
+            }
+
+            std::vector<int64_t> work(static_cast<size_t>(B) * tHW);
+            if (B_d > 0) {
+                std::vector<int64_t> d_work(static_cast<size_t>(B_d) * tHW);
+                parallel_for(static_cast<size_t>(B_d), n_threads, [&](size_t b0, size_t b1) {
+                    for (size_t b = b0; b < b1; ++b) {
+                        int64_t* pl = d_work.data() + b * tHW;
+                        for (size_t si = 0; si < n_d_subs; ++si) {
+                            const auto& sd = sched[si];
+                            int sh = sd.h(), sw = sd.w();
+                            int p = (base_k > 0) ? std::max(0, k_target - sd.offset) : 0;
+                            const int64_t* src = cur_subs[si].data() + b * sh * sw;
+                            for (int y = 0; y < sh; ++y) {
+                                int64_t* dst = pl + static_cast<size_t>(sd.y0 + y) * tw + sd.x0;
+                                const int64_t* srow = src + static_cast<size_t>(y) * sw;
+                                if (p == 0) std::memcpy(dst, srow, static_cast<size_t>(sw) * sizeof(int64_t));
+                                else for (int x = 0; x < sw; ++x) dst[x] = dequant_mid(srow[x], p);
+                            }
+                        }
+                    }
+                });
+                cur_subs.clear();
+                dwt53_2d_cube(d_work.data(), B_d, th, tw, plan, true, n_threads);
+                parallel_for(static_cast<size_t>(B_d), n_threads, [&](size_t i0, size_t i1) {
+                    for (size_t di = i0; di < i1; ++di)
+                        std::memcpy(work.data() + static_cast<size_t>(d_idx[di]) * tHW,
+                                    d_work.data() + di * tHW,
+                                    tHW * sizeof(int64_t));
+                });
+            }
+            parallel_for(static_cast<size_t>(B_p), n_threads, [&](size_t i0, size_t i1) {
+                int p = (base_k > 0) ? k_target : 0;
+                for (size_t pi = i0; pi < i1; ++pi) {
+                    int64_t* dst = work.data() + static_cast<size_t>(p_idx[pi]) * tHW;
+                    const int64_t* src = cur_plain.data() + pi * tHW;
+                    if (p == 0) std::memcpy(dst, src, tHW * sizeof(int64_t));
+                    else for (size_t i = 0; i < tHW; ++i) dst[i] = dequant_mid(src[i], p);
+                }
+            });
+            return work;
         }
     }
 
@@ -873,6 +1416,7 @@ struct ParsedHnd4Meta {
     std::array<uint8_t, 32> sha{};
     int B = 0, H = 0, W = 0;
     HistLut lut;
+    std::vector<uint8_t> dwt_mask;
     SpectralModel sm;
     std::vector<TileIndexEntry> index;
     size_t payload_start = 0;
@@ -950,6 +1494,15 @@ static ParsedHnd4Meta parse_hnd4_meta(const uint8_t* data, size_t len, uint64_t 
     if (m.flags & FLAG_HIST_LUT) {
         if (m.max_error != 0) throw std::runtime_error("FLAG_HIST_LUT cannot combine with near-lossless max_error");
         m.lut = parse_hist_lut(data, sp_pos, sp_end, m.dt_code);
+    }
+    if (m.flags & FLAG_DWT_MASK) {
+        if (m.n_lv == 0) throw std::runtime_error("FLAG_DWT_MASK invalid when n_lv == 0");
+        size_t mask_bytes = (static_cast<size_t>(m.B) + 7u) >> 3;
+        if (mask_bytes > sp_end - sp_pos) throw std::runtime_error("Truncated HND4 DWT band mask");
+        m.dwt_mask.resize(static_cast<size_t>(m.B));
+        for (int b = 0; b < m.B; ++b)
+            m.dwt_mask[static_cast<size_t>(b)] = static_cast<uint8_t>((data[sp_pos + (b >> 3)] >> (b & 7)) & 1u);
+        sp_pos += mask_bytes;
     }
     m.sm = parse_spectral_model(data, sp_pos, sp_end - sp_pos, m.spec_code, m.B);
     m.index.resize(static_cast<size_t>(n_tiles));
@@ -1321,9 +1874,27 @@ static std::vector<uint8_t> encode_hnd4_buffer(const uint8_t* raw_bytes, size_t 
     auto sm = fit_spectral_model(Xs.data(), B, nsamp, tot, opt.mode, use_i32_neon, n_threads);
     Xs.clear(); Xs.shrink_to_fit();
 
+    // Per-band adaptive 2D 5/3 DWT bypass probe on a contiguous centered spatial patch (<= 32 MB)
+    std::vector<uint8_t> dwt_mask;
+    if (opt.dwt_mask != 0 && opt.levels > 0) {
+        int py0 = 0, ph = 0, px0 = 0, pw = 0;
+        compute_dwt_probe_patch(B, H, W, tile_h, tile_w, py0, ph, px0, pw);
+        std::vector<int64_t> patch(static_cast<size_t>(B) * ph * pw);
+        extract_tile_from_mem(raw_bytes, d0, d1, d2, dt_code, opt.spec_axis, B, py0, ph, px0, pw, patch.data());
+        if (lut.enabled) {
+            for (int64_t& v : patch) v = apply_hist_lut_fwd(v, lut);
+        } else if (opt.max_error > 0) {
+            for (int64_t& v : patch) v = nl_quant(v, opt.max_error);
+        }
+        apply_spectral_forward(patch.data(), B, static_cast<size_t>(ph) * pw, sm, use_i32_neon, n_threads);
+        dwt_mask = compute_band_dwt_mask(patch.data(), B, ph, pw, H, W, opt.levels, opt.dwt_mask, n_threads);
+    }
+    auto dwt_mask_bytes = pack_dwt_mask_bytes(dwt_mask);
+
     std::vector<uint8_t> spec_blob;
-    spec_blob.reserve(lut.bytes.size() + sm.bytes.size());
+    spec_blob.reserve(lut.bytes.size() + dwt_mask_bytes.size() + sm.bytes.size());
     spec_blob.insert(spec_blob.end(), lut.bytes.begin(), lut.bytes.end());
+    spec_blob.insert(spec_blob.end(), dwt_mask_bytes.begin(), dwt_mask_bytes.end());
     spec_blob.insert(spec_blob.end(), sm.bytes.begin(), sm.bytes.end());
 
     auto sha = sha256_bytes(raw_bytes, n_bytes);
@@ -1331,6 +1902,7 @@ static std::vector<uint8_t> encode_hnd4_buffer(const uint8_t* raw_bytes, size_t 
     if (n_tiles > 1) flags |= FLAG_TILED;
     if (opt.max_error > 0) flags |= FLAG_NEAR_LOSSLESS | FLAG_LOSSY;
     if (lut.enabled) flags |= FLAG_HIST_LUT;
+    if (!dwt_mask.empty()) flags |= FLAG_DWT_MASK;
 
     std::vector<TileIndexEntry> index(n_tiles);
     std::vector<uint8_t> all_tile_payloads;
@@ -1355,7 +1927,8 @@ static std::vector<uint8_t> encode_hnd4_buffer(const uint8_t* raw_bytes, size_t 
                 for (int64_t& v : work) v = nl_quant(v, opt.max_error);
             }
             apply_spectral_forward(work.data(), B, tHW, sm, use_i32_neon, n_threads);
-            auto et = encode_tile_layers(work.data(), B, th, tw, opt.levels, opt.base_k, n_stripes, n_threads);
+            auto et = encode_tile_layers(work.data(), B, th, tw, opt.levels, opt.base_k, n_stripes, n_threads,
+                                         dwt_mask.empty() ? nullptr : &dwt_mask);
 
             size_t tile_raw_bytes = orig_tile.size() * itemsize;
             if (opt.max_error == 0 && et.payload.size() >= tile_raw_bytes && tile_raw_bytes <= 0xFFFFFFFFULL) {
@@ -1368,7 +1941,8 @@ static std::vector<uint8_t> encode_hnd4_buffer(const uint8_t* raw_bytes, size_t 
                 size_t lc = 0;
                 auto dec_w = decode_tile_layers(et.payload.data(), et.payload.size(), B, th, tw,
                                                 opt.levels, opt.base_k, n_stripes, 0, -1,
-                                                et.layer_bytes.data(), et.layer_crc.data(), true, lc, n_threads);
+                                                et.layer_bytes.data(), et.layer_crc.data(), true, lc, n_threads,
+                                                dwt_mask.empty() ? nullptr : &dwt_mask);
                 apply_spectral_inverse(dec_w.data(), B, tHW, sm, use_i32_neon, n_threads);
                 for (size_t i = 0; i < orig_tile.size(); ++i) {
                     int64_t rec_v = lut.enabled ? apply_hist_lut_inv(dec_w[i], lut)
@@ -1403,6 +1977,7 @@ static std::vector<uint8_t> encode_hnd4_buffer(const uint8_t* raw_bytes, size_t 
         out.insert(out.end(), hdr.begin(), hdr.end());
         out.insert(out.end(), raw_bytes, raw_bytes + n_bytes);
         lut.enabled = false; lut.K = 0;
+        dwt_mask.clear();
     } else {
         std::vector<uint8_t> idx_buf, hdr;
         pack_tile_index(idx_buf, index);
@@ -1428,6 +2003,18 @@ static std::vector<uint8_t> encode_hnd4_buffer(const uint8_t* raw_bytes, size_t 
         st_out->raw_bytes = n_bytes; st_out->compressed_bytes = out.size();
         st_out->verified = opt.verify; st_out->verified_max_abs_err = max_verified_err;
         st_out->hist_lut_used = lut.enabled; st_out->hist_lut_unique = lut.K;
+        if (opt.max_error == 0 && total_comp_sz >= HDR4_SIZE + n_bytes) {
+            st_out->dwt_bands_active = 0; st_out->dwt_bands_bypassed = 0;
+        } else if (opt.levels == 0) {
+            st_out->dwt_bands_active = 0; st_out->dwt_bands_bypassed = static_cast<uint32_t>(B);
+        } else if (dwt_mask.empty()) {
+            st_out->dwt_bands_active = static_cast<uint32_t>(B); st_out->dwt_bands_bypassed = 0;
+        } else {
+            uint32_t act = 0;
+            for (uint8_t v : dwt_mask) act += (v != 0);
+            st_out->dwt_bands_active = act;
+            st_out->dwt_bands_bypassed = static_cast<uint32_t>(B) - act;
+        }
     }
     return out;
 }
@@ -1523,7 +2110,8 @@ static DecodedCube decode_hnd4_buffer(const uint8_t* data, size_t len, const Dec
                 work = decode_tile_layers(data + e.offset, avail, m.B, th, tw,
                                           m.n_lv, m.base_k, m.n_stripes, opt.stop_layer, opt.max_level,
                                           e.layer_bytes.data(), e.layer_crc.data(),
-                                          opt.verify_crc, res.crc_layers_verified, n_threads);
+                                          opt.verify_crc, res.crc_layers_verified, n_threads,
+                                          m.dwt_mask.empty() ? nullptr : &m.dwt_mask);
                 apply_spectral_inverse(work.data(), m.B, static_cast<size_t>(th) * tw, m.sm, use_i32_neon, n_threads);
                 if (m.lut.enabled) {
                     for (int64_t& v : work) v = apply_hist_lut_inv(v, m.lut);
@@ -1602,7 +2190,7 @@ std::vector<uint8_t> encode(const uint8_t* raw_bytes, size_t n_bytes,
                 resolved.mode = (sp_ax < 0) ? "none" : opt.mode;
                 local_st.d0 = resolved.d0; local_st.d1 = resolved.d1; local_st.d2 = resolved.d2;
                 local_st.spec_axis = sp_ax;
-                if (resolved.tile_size > 0 || resolved.max_error > 0 || resolved.per_layer_crc || lut_chk.enabled) {
+                if (resolved.tile_size > 0 || resolved.max_error > 0 || resolved.per_layer_crc || lut_chk.enabled || resolved.dwt_mask == 1) {
                     blob = encode_hnd4_buffer(raw_bytes, n_bytes, resolved, &local_st, FLAG_BLIND);
                     local_st.spec_axis = sp_ax;
                 } else {
@@ -1646,7 +2234,7 @@ std::vector<uint8_t> encode(const uint8_t* raw_bytes, size_t n_bytes,
             scan_hist_bits_mem(raw_bytes, n_bytes, dt_code, hb);
             auto_lut = build_hist_lut_from_bits(hb, dt_code, static_cast<size_t>(tot64), opt.hist_lut, 0).enabled;
         }
-        if (opt.tile_size > 0 || opt.max_error > 0 || opt.per_layer_crc || auto_lut) {
+        if (opt.tile_size > 0 || opt.max_error > 0 || opt.per_layer_crc || auto_lut || opt.dwt_mask == 1) {
             blob = encode_hnd4_buffer(raw_bytes, n_bytes, opt, &local_st);
         } else {
             blob = encode_hnd3_v3(raw_bytes, opt.d0, opt.d1, opt.d2, dt_code, opt.mode,
@@ -1760,7 +2348,7 @@ FileInfo inspect_file(const std::string& path) {
 // =============================================================================
 EncodeStats encode_file(const std::string& in_path, const std::string& out_path, const EncodeOptions& opt) {
     validate_encode_opts(opt);
-    bool use_streaming_hnd4 = (!opt.blind) && (opt.tile_size > 0 || opt.max_error > 0 || opt.per_layer_crc || opt.hist_lut == 1);
+    bool use_streaming_hnd4 = (!opt.blind) && (opt.tile_size > 0 || opt.max_error > 0 || opt.per_layer_crc || opt.hist_lut == 1 || opt.dwt_mask == 1);
     if (!use_streaming_hnd4) {
         std::ifstream fin(in_path, std::ios::binary | std::ios::ate);
         if (!fin) throw std::runtime_error("Cannot open input file: " + in_path);
@@ -1823,9 +2411,27 @@ EncodeStats encode_file(const std::string& in_path, const std::string& out_path,
     auto sm = fit_spectral_model(Xs.data(), B, nsamp, static_cast<size_t>(tot64), opt.mode, use_i32_neon, n_threads);
     Xs.clear(); Xs.shrink_to_fit();
 
+    // Pass 2b: Contiguous centered spatial patch (<= 32 MB) for per-band 2D 5/3 DWT bypass mask!
+    std::vector<uint8_t> dwt_mask;
+    if (opt.dwt_mask != 0 && opt.levels > 0) {
+        int py0 = 0, ph = 0, px0 = 0, pw = 0;
+        compute_dwt_probe_patch(B, H, W, tile_h, tile_w, py0, ph, px0, pw);
+        std::vector<int64_t> patch(static_cast<size_t>(B) * ph * pw);
+        extract_tile_from_file(fin, opt.d0, opt.d1, opt.d2, dt_code, opt.spec_axis, B, py0, ph, px0, pw, patch.data());
+        if (lut.enabled) {
+            for (int64_t& v : patch) v = apply_hist_lut_fwd(v, lut);
+        } else if (opt.max_error > 0) {
+            for (int64_t& v : patch) v = nl_quant(v, opt.max_error);
+        }
+        apply_spectral_forward(patch.data(), B, static_cast<size_t>(ph) * pw, sm, use_i32_neon, n_threads);
+        dwt_mask = compute_band_dwt_mask(patch.data(), B, ph, pw, H, W, opt.levels, opt.dwt_mask, n_threads);
+    }
+    auto dwt_mask_bytes = pack_dwt_mask_bytes(dwt_mask);
+
     std::vector<uint8_t> spec_blob;
-    spec_blob.reserve(lut.bytes.size() + sm.bytes.size());
+    spec_blob.reserve(lut.bytes.size() + dwt_mask_bytes.size() + sm.bytes.size());
     spec_blob.insert(spec_blob.end(), lut.bytes.begin(), lut.bytes.end());
+    spec_blob.insert(spec_blob.end(), dwt_mask_bytes.begin(), dwt_mask_bytes.end());
     spec_blob.insert(spec_blob.end(), sm.bytes.begin(), sm.bytes.end());
 
     // Reserve header + spec_blob + tile index table on disk, then stream tiles one-by-one!
@@ -1859,7 +2465,8 @@ EncodeStats encode_file(const std::string& in_path, const std::string& out_path,
                 for (int64_t& v : work) v = nl_quant(v, opt.max_error);
             }
             apply_spectral_forward(work.data(), B, tHW, sm, use_i32_neon, n_threads);
-            auto et = encode_tile_layers(work.data(), B, th, tw, opt.levels, opt.base_k, n_stripes, n_threads);
+            auto et = encode_tile_layers(work.data(), B, th, tw, opt.levels, opt.base_k, n_stripes, n_threads,
+                                         dwt_mask.empty() ? nullptr : &dwt_mask);
             work.clear(); work.shrink_to_fit();
 
             size_t tile_raw_bytes = orig_tile.size() * itemsize;
@@ -1872,7 +2479,8 @@ EncodeStats encode_file(const std::string& in_path, const std::string& out_path,
                 size_t lc = 0;
                 auto dec_w = decode_tile_layers(et.payload.data(), et.payload.size(), B, th, tw,
                                                 opt.levels, opt.base_k, n_stripes, 0, -1,
-                                                et.layer_bytes.data(), et.layer_crc.data(), true, lc, n_threads);
+                                                et.layer_bytes.data(), et.layer_crc.data(), true, lc, n_threads,
+                                                dwt_mask.empty() ? nullptr : &dwt_mask);
                 apply_spectral_inverse(dec_w.data(), B, tHW, sm, use_i32_neon, n_threads);
                 for (size_t i = 0; i < orig_tile.size(); ++i) {
                     int64_t rec_v = lut.enabled ? apply_hist_lut_inv(dec_w[i], lut)
@@ -1921,11 +2529,13 @@ EncodeStats encode_file(const std::string& in_path, const std::string& out_path,
         fraw.flush();
         cur_off = HDR4_SIZE + file_sz;
         lut.enabled = false; lut.K = 0;
+        dwt_mask.clear();
     } else {
         uint8_t flags = FLAG_CRC32C;
         if (n_tiles > 1) flags |= FLAG_TILED;
         if (opt.max_error > 0) flags |= FLAG_NEAR_LOSSLESS | FLAG_LOSSY;
         if (lut.enabled) flags |= FLAG_HIST_LUT;
+        if (!dwt_mask.empty()) flags |= FLAG_DWT_MASK;
 
         std::vector<uint8_t> idx_buf, hdr;
         pack_tile_index(idx_buf, index);
@@ -1953,6 +2563,18 @@ EncodeStats encode_file(const std::string& in_path, const std::string& out_path,
     st.encode_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     st.verified = opt.verify; st.verified_max_abs_err = max_verified_err;
     st.hist_lut_used = lut.enabled; st.hist_lut_unique = lut.K;
+    if (opt.max_error == 0 && cur_off == HDR4_SIZE + file_sz && !lut.enabled && dwt_mask.empty()) {
+        st.dwt_bands_active = 0; st.dwt_bands_bypassed = 0;
+    } else if (opt.levels == 0) {
+        st.dwt_bands_active = 0; st.dwt_bands_bypassed = static_cast<uint32_t>(B);
+    } else if (dwt_mask.empty()) {
+        st.dwt_bands_active = static_cast<uint32_t>(B); st.dwt_bands_bypassed = 0;
+    } else {
+        uint32_t act = 0;
+        for (uint8_t v : dwt_mask) act += (v != 0);
+        st.dwt_bands_active = act;
+        st.dwt_bands_bypassed = static_cast<uint32_t>(B) - act;
+    }
     return st;
 }
 
@@ -2152,7 +2774,8 @@ DecodedCube decode_file(const std::string& in_path, const std::string& out_path,
                 work = decode_tile_layers(tbuf.data(), tbuf.size(), m.B, th, tw,
                                           m.n_lv, m.base_k, m.n_stripes, opt.stop_layer, opt.max_level,
                                           e.layer_bytes.data(), e.layer_crc.data(),
-                                          opt.verify_crc, res.crc_layers_verified, n_threads);
+                                          opt.verify_crc, res.crc_layers_verified, n_threads,
+                                          m.dwt_mask.empty() ? nullptr : &m.dwt_mask);
                 tbuf.clear(); tbuf.shrink_to_fit();
                 apply_spectral_inverse(work.data(), m.B, static_cast<size_t>(th) * tw, m.sm, use_i32_neon, n_threads);
                 if (m.lut.enabled) {
@@ -2280,6 +2903,10 @@ int hnd3_encode_buffer(const uint8_t* raw, size_t raw_len, const hnd3_c_encode_o
         else if (opts->hist_lut_mode == 1) o.hist_lut = 1;
         else if (opts->hist_lut_mode == 2) o.hist_lut = 0;
         else { write_err(err_buf, err_buf_len, "Invalid hist_lut_mode"); return 1; }
+        if (opts->dwt_mask_mode == 0) o.dwt_mask = -1;
+        else if (opts->dwt_mask_mode == 1) o.dwt_mask = 1;
+        else if (opts->dwt_mask_mode == 2) o.dwt_mask = 0;
+        else { write_err(err_buf, err_buf_len, "Invalid dwt_mask_mode"); return 1; }
         auto v = hnd3::encode(raw, raw_len, o);
         uint8_t* p = static_cast<uint8_t*>(std::malloc(std::max<size_t>(1, v.size())));
         if (!p) { write_err(err_buf, err_buf_len, "Out of memory"); return 2; }
